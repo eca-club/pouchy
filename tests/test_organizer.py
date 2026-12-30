@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import shutil
 import socket
 import tempfile
@@ -286,6 +288,7 @@ def test_overwrite_policy_does_not_replace_a_directory(tmp_path: Path) -> None:
     assert source.read_text(encoding="utf-8") == "new"
     assert inner.read_text(encoding="utf-8") == "keep"
     assert blocker.is_dir()
+    assert list(folder.glob(".pouchy-overwrite-*")) == []
 
 
 def test_skip_policy_keeps_conflicting_file_in_place(tmp_path: Path) -> None:
@@ -713,3 +716,261 @@ def test_custom_target_conflict_uses_configured_conflict_policy(tmp_path: Path) 
     assert result.moved[0].destination == external / "archive (1).zip"
     assert old.read_text(encoding="utf-8") == "old"
     assert (external / "archive (1).zip").read_text(encoding="utf-8") == "new"
+
+
+def _patch_cross_device_replace(
+    monkeypatch: pytest.MonkeyPatch,
+    source: Path,
+    *,
+    replacement_error: OSError | None = None,
+) -> list[tuple[Path, Path]]:
+    """模拟源文件在另一文件系统：源 -> 目标的第一次 os.replace 报 EXDEV。"""
+    real_replace = os.replace
+    calls: list[tuple[Path, Path]] = []
+
+    def fake_replace(src: object, dst: object) -> None:
+        src_path = Path(src)
+        dst_path = Path(dst)
+        calls.append((src_path, dst_path))
+        if src_path == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        if replacement_error is not None:
+            raise replacement_error
+        real_replace(src, dst)
+
+    monkeypatch.setattr("pouchy.organizer.os.replace", fake_replace)
+    return calls
+
+
+def test_same_device_overwrite_uses_original_atomic_replace_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "文档"
+    target = _write(folder / "report.pdf", "old")
+    source = _write(tmp_path / "report.pdf", "new")
+    real_replace = os.replace
+    calls: list[tuple[Path, Path]] = []
+
+    def spy_replace(src: object, dst: object) -> None:
+        calls.append((Path(src), Path(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr("pouchy.organizer.os.replace", spy_replace)
+
+    result = organize_directory(tmp_path, conflict_policy="overwrite")
+
+    assert result.moved_count == 1
+    assert result.moved[0].overwritten is True
+    assert calls == [(source, target)]
+    assert target.read_text(encoding="utf-8") == "new"
+    assert not source.exists()
+    assert list(folder.glob(".pouchy-overwrite-*")) == []
+
+
+def test_cross_device_overwrite_succeeds_via_target_temp_and_atomic_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new content")
+    calls = _patch_cross_device_replace(monkeypatch, source)
+    rules = (Rule(category="外部文档", extensions=(".pdf",), target=str(external)),)
+
+    result = organize_directory(downloads, conflict_policy="overwrite", rules=rules)
+
+    assert result.moved_count == 1
+    assert result.skipped_count == 0
+    assert result.moved[0].source == source
+    assert result.moved[0].destination == target
+    assert result.moved[0].overwritten is True
+    assert target.read_text(encoding="utf-8") == "new content"
+    assert not source.exists()
+    assert len(calls) == 2
+    assert calls[0] == (source, target)
+    assert calls[1][1] == target
+    assert calls[1][0].parent == external
+    assert calls[1][0].name.startswith(".pouchy-overwrite-")
+    assert calls[1][0].name.endswith(".tmp")
+    assert not calls[1][0].exists()
+    assert list(external.glob(".pouchy-overwrite-*")) == []
+    assert sorted(item.name for item in external.iterdir()) == ["report.pdf"]
+    assert list(downloads.iterdir()) == []
+
+
+def test_cross_device_overwrite_copy_failure_preserves_target_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new")
+    calls = _patch_cross_device_replace(monkeypatch, source)
+
+    def failing_copy(src_file: object, dst_file: object, *args: object, **kwargs: object) -> None:
+        dst_file.write(b"partial")  # type: ignore[attr-defined]
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("pouchy.organizer.shutil.copyfileobj", failing_copy)
+    rules = (Rule(category="外部文档", extensions=(".pdf",), target=str(external)),)
+
+    result = organize_directory(downloads, conflict_policy="overwrite", rules=rules)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert result.skipped[0].path == source
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "跨文件系统覆盖失败" in reason
+    assert "复制源文件到临时文件失败" in reason
+    assert "No space left on device" in reason
+    assert target.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
+    assert len(calls) == 1
+    assert list(external.glob(".pouchy-overwrite-*")) == []
+    assert sorted(item.name for item in external.iterdir()) == ["report.pdf"]
+
+
+def test_cross_device_overwrite_temp_creation_failure_preserves_target_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new")
+    _patch_cross_device_replace(monkeypatch, source)
+    real_mkstemp = tempfile.mkstemp
+
+    def flaky_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+        prefix = kwargs.get("prefix")
+        if isinstance(prefix, str) and prefix.startswith(".pouchy-overwrite-"):
+            raise PermissionError("无法创建临时文件")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.tempfile.mkstemp", flaky_mkstemp)
+    rules = (Rule(category="外部文档", extensions=(".pdf",), target=str(external)),)
+
+    result = organize_directory(downloads, conflict_policy="overwrite", rules=rules)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "跨文件系统覆盖失败：无法在目标目录创建临时文件" in reason
+    assert "无法创建临时文件" in reason
+    assert target.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
+    assert list(external.glob(".pouchy-overwrite-*")) == []
+    assert sorted(item.name for item in external.iterdir()) == ["report.pdf"]
+
+
+def test_cross_device_overwrite_replace_failure_preserves_target_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new")
+    calls = _patch_cross_device_replace(
+        monkeypatch, source, replacement_error=PermissionError("替换被拒绝")
+    )
+    rules = (Rule(category="外部文档", extensions=(".pdf",), target=str(external)),)
+
+    result = organize_directory(downloads, conflict_policy="overwrite", rules=rules)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "跨文件系统覆盖失败" in reason
+    assert "无法替换目标" in reason
+    assert "替换被拒绝" in reason
+    assert target.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
+    assert len(calls) == 2
+    assert calls[1][0].parent == external
+    assert not calls[1][0].exists()
+    assert list(external.glob(".pouchy-overwrite-*")) == []
+    assert sorted(item.name for item in external.iterdir()) == ["report.pdf"]
+
+
+def test_cross_device_overwrite_source_unlink_failure_reports_partial_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new")
+    calls = _patch_cross_device_replace(monkeypatch, source)
+    real_unlink = Path.unlink
+
+    def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            raise PermissionError("源文件被占用")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    rules = (Rule(category="外部文档", extensions=(".pdf",), target=str(external)),)
+
+    result = organize_directory(downloads, conflict_policy="overwrite", rules=rules)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "已更新为新内容" in reason
+    assert "删除源文件" in reason
+    assert "源文件仍在原处" in reason
+    assert "源文件被占用" in reason
+    assert target.read_text(encoding="utf-8") == "new"
+    assert source.read_text(encoding="utf-8") == "new"
+    assert len(calls) == 2
+    assert list(external.glob(".pouchy-overwrite-*")) == []
+    assert sorted(item.name for item in external.iterdir()) == ["report.pdf"]
+
+
+def test_cross_device_overwrite_temp_cleanup_failure_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new")
+    _patch_cross_device_replace(
+        monkeypatch, source, replacement_error=PermissionError("替换被拒绝")
+    )
+    real_unlink = Path.unlink
+
+    def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self.name.startswith(".pouchy-overwrite-"):
+            raise PermissionError("临时文件被占用")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    rules = (Rule(category="外部文档", extensions=(".pdf",), target=str(external)),)
+
+    result = organize_directory(downloads, conflict_policy="overwrite", rules=rules)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    reason = result.skipped[0].reason
+    assert "无法替换目标" in reason
+    assert "临时文件清理失败" in reason
+    assert "临时文件被占用" in reason
+    assert target.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
+    temp_files = list(external.glob(".pouchy-overwrite-*"))
+    assert len(temp_files) == 1
+    assert temp_files[0].name in reason

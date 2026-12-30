@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import shutil
 from pathlib import Path
 
@@ -422,3 +424,89 @@ def test_cli_unreadable_default_config_reports_error_and_moves_nothing(
     assert "无法读取配置文件" in captured.err
     assert captured.out == ""
     assert sorted(item.name for item in downloads.iterdir()) == ["report.pdf"]
+
+
+def test_cli_cross_device_overwrite_success_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    external = tmp_path / "external"
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new")
+    config = _write(
+        tmp_path / "config.toml",
+        "\n".join(
+            [
+                'conflict_policy = "overwrite"',
+                "",
+                "[[rules]]",
+                'category = "外部文档"',
+                'extensions = [".pdf"]',
+                f"target = {_toml_basic_string(str(external))}",
+                "",
+            ]
+        ),
+    )
+    real_replace = os.replace
+
+    def fake_replace(src: object, dst: object) -> None:
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("pouchy.organizer.os.replace", fake_replace)
+
+    assert main([str(downloads), "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 1 个文件，跳过 0 个文件" in out
+    assert f"report.pdf -> {target}（已覆盖同名文件）" in out
+    assert target.read_text(encoding="utf-8") == "new"
+    assert not source.exists()
+    assert list(external.glob(".pouchy-overwrite-*")) == []
+
+
+def test_cli_cross_device_overwrite_failure_reason_in_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    external = tmp_path / "external"
+    target = _write(external / "report.pdf", "old")
+    source = _write(downloads / "report.pdf", "new")
+    config = _write(
+        tmp_path / "config.toml",
+        "\n".join(
+            [
+                'conflict_policy = "overwrite"',
+                "",
+                "[[rules]]",
+                'category = "外部文档"',
+                'extensions = [".pdf"]',
+                f"target = {_toml_basic_string(str(external))}",
+                "",
+            ]
+        ),
+    )
+    real_replace = os.replace
+
+    def fake_replace(src: object, dst: object) -> None:
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_replace(src, dst)
+
+    def failing_copy(src_file: object, dst_file: object, *args: object, **kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("pouchy.organizer.os.replace", fake_replace)
+    monkeypatch.setattr("pouchy.organizer.shutil.copyfileobj", failing_copy)
+
+    assert main([str(downloads), "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 0 个文件，跳过 1 个文件" in out
+    assert "report.pdf：移动失败：" in out
+    assert "跨文件系统覆盖失败：复制源文件到临时文件失败：No space left on device" in out
+    assert "No space left on device" in out
+    assert target.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
+    assert list(external.glob(".pouchy-overwrite-*")) == []
