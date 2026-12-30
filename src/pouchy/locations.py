@@ -77,7 +77,7 @@ def _read_windows_download_folder() -> str | None:
 
 def _xdg_download_dir(home: Path, env: Mapping[str, str]) -> Path:
     config_home = env.get("XDG_CONFIG_HOME")
-    config_dir = Path(config_home) if config_home else home / ".config"
+    config_dir = _absolute_env_path(config_home) or home / ".config"
     value = _read_xdg_download_value(config_dir / "user-dirs.dirs")
     if value:
         expanded = value.replace("$HOME", str(home))
@@ -86,6 +86,16 @@ def _xdg_download_dir(home: Path, env: Mapping[str, str]) -> Path:
         if expanded and not _same_path(candidate, home):
             return candidate
     return home / "Downloads"
+
+
+def _absolute_env_path(value: str | None) -> Path | None:
+    """XDG 规范要求 XDG_CONFIG_HOME 是绝对路径；相对路径视为无效。"""
+    if not value:
+        return None
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return None
 
 
 def _same_path(left: Path, right: Path) -> bool:

@@ -21,6 +21,16 @@ def test_linux_uses_downloads_in_home_without_xdg_config(tmp_path: Path) -> None
     assert result == tmp_path / "Downloads"
 
 
+def test_linux_ignores_relative_xdg_config_home(tmp_path: Path) -> None:
+    result = default_download_dir(
+        system="linux",
+        home=tmp_path / "home",
+        env={"XDG_CONFIG_HOME": "relative/config"},
+    )
+
+    assert result == tmp_path / "home" / "Downloads"
+
+
 def test_linux_reads_xdg_download_dir_from_user_dirs(tmp_path: Path) -> None:
     home = tmp_path / "home"
     config = home / ".config"
