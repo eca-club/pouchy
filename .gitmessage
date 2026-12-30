@@ -1,0 +1,5 @@
+# <type>(<scope>): <中文描述>
+#
+# type: feat | fix | docs | chore | refactor | test
+# 主题行 ≤ 50 字，结尾不加句号
+# 正文写「为什么」，不写「改了什么」——改动本身看 diff

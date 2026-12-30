@@ -1,0 +1,158 @@
+# 规则是惰性的：只有对应文件真的出现时才生效，所以多语言共存不会影响没用到的项目。
+# 初始化时不用删任何一段；用不到就留着，它不会让仓库「带上那门语言」。
+
+# ============ 通用 ============
+# 操作系统
+Thumbs.db
+desktop.ini
+.DS_Store
+*~
+.directory
+
+# 编辑器与 IDE
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+
+# 环境与密钥（.env.example 例外）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 日志与临时文件
+*.log
+logs/
+tmp/
+.temp/
+.cache/
+*.tmp
+
+# 构建产物目录（多数语言通用）
+dist/
+build/
+out/
+target/
+coverage/
+
+# 压缩包与镜像
+*.zip
+*.7z
+*.tar.gz
+*.tgz
+*.iso
+
+# 编译产物（C / C++ / Rust / Go / 混合项目）
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.elf
+*.pdb
+*.ilk
+*.exp
+*.gcda
+*.gcno
+
+# ============ Python ============
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.conda/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+.eggs/
+wheels/
+
+# ============ Node / JS / TS ============
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/
+*.tsbuildinfo
+.next/
+.nuxt/
+.turbo/
+.eslintcache
+.prettiercache
+web_modules/
+
+# ============ Rust ============
+**/*.rs.bk
+**/*.rs.tmp
+# 注意：Cargo.lock 对可执行项目应当提交，不要忽略
+
+# ============ Go ============
+*.test
+*.prof
+*.coverprofile
+coverage.out
+# 注意：go.sum / go.work.sum 应当提交；vendor/ 是否提交由项目决定
+
+# ============ C / C++ ============
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+cmake-build-*/
+compile_commands.json
+*.ninja
+*.dSYM/
+*.sln.iml
+
+# ============ Java / Kotlin / Gradle ============
+*.class
+*.war
+*.ear
+.gradle/
+.gradletasknamecache
+TestResults/
+
+# ============ C# / .NET ============
+**/bin/Debug/
+**/bin/Release/
+**/obj/
+.vs/
+*.user
+*.suo
+*.nupkg
+*.snupkg
+*.pdb.meta
+
+# ============ 数据与文档工具 ============
+# Jupyter
+.ipynb_checkpoints/
+
+# LaTeX（*.log / *.aux 产生的中间文件）
+*.aux
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# ============ 基础设施 ============
+# Terraform 状态（可能含凭据，绝不入库）
+.terraform/
+*.tfstate
+*.tfstate.*
+# 注意：.terraform.lock.hcl 应当提交

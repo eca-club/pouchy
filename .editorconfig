@@ -1,0 +1,13 @@
+root = true
+
+# 只放与语言无关的约定；缩进宽度、行宽等按语言差异，由初始化时追加
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
