@@ -7,7 +7,8 @@
 | 文档 | 内容 |
 |---|---|
 | [requirements.md](requirements.md) | 需求占位：以飞书版本为准，由飞书写入并同步到本仓库 |
-| [organize.md](organize.md) | 单次整理：用法、默认下载目录、分类与跳过规则、同名冲突 |
+| [organize.md](organize.md) | 单次整理：用法、默认下载目录、分类与跳过规则、同名冲突、失败处理 |
+| [config.md](config.md) | 配置：文件位置、冲突策略 `conflict_policy` 与校验 |
 
 仓库整体结构见根目录的 [`STRUCTURE.md`](../STRUCTURE.md)。
 
