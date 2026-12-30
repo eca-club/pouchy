@@ -19,24 +19,26 @@ pouchy/
 │  └─ pouchy/
 │     ├─ __init__.py              包元数据：版本号
 │     ├─ __main__.py              支持 python -m pouchy 运行
-│     ├─ categories.py            内置分类规则：扩展名到分类文件夹
-│     ├─ config.py                用户配置：配置文件路径、冲突策略读取与校验
+│     ├─ categories.py            内置默认分类规则数据：扩展名到分类文件夹
+│     ├─ config.py                用户配置：文件路径、冲突策略、自定义规则解析与校验
 │     ├─ locations.py             识别 Windows / Linux / macOS 默认下载目录
-│     ├─ organizer.py             单次整理：跳过规则、冲突策略、失败处理与移动
+│     ├─ organizer.py             单次整理：按规则匹配、目标目录预检、冲突策略、失败处理与移动
+│     ├─ rules.py                 分类规则匹配（扩展名/文件名正则）与目标目录解析（供整理与后续监控复用）
 │     └─ cli.py                   命令行入口：整理目录、配置文件、摘要输出、--version 与帮助
 │
 ├─ tests/
 │  ├─ test_categories.py          分类规则的单元测试
-│  ├─ test_config.py              配置路径、读取、默认值与非法配置的单元测试
+│  ├─ test_config.py              配置路径、规则解析、默认值与非法配置的单元测试
 │  ├─ test_locations.py           三平台默认下载目录识别的单元测试（模拟数据，含 XDG 回退）
-│  ├─ test_organizer.py           整理的集成测试：分类、跳过、冲突策略、失败处理、幂等、本地执行
-│  └─ test_cli.py                 命令行测试：默认目录、指定目录、配置策略、摘要与错误
+│  ├─ test_organizer.py           整理的集成测试：默认/自定义规则、目标目录、跳过、冲突、失败处理、幂等
+│  ├─ test_rules.py               规则匹配、优先级与目标目录解析的单元测试
+│  └─ test_cli.py                 命令行测试：默认/指定目录、自定义规则、配置策略、摘要与错误
 │
 ├─ docs/
 │  ├─ README.md                   文档索引与登记约定
 │  ├─ requirements.md             需求占位：以飞书版本为准，同步写入本仓库
-│  ├─ organize.md                 单次整理：用法、默认目录、分类、跳过、冲突与失败处理
-│  └─ config.md                   配置：文件位置、冲突策略与校验
+│  ├─ organize.md                 单次整理：用法、默认目录、分类、跳过、托管文件夹、冲突与失败处理
+│  └─ config.md                   配置：文件位置、规则格式与示例、冲突策略、目标目录与校验
 │
 └─ .github/
    ├─ pull_request_template.md    PR 模板：做了什么 / 为什么 / 怎么验证 / 检查

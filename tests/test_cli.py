@@ -243,3 +243,182 @@ def test_cli_move_failure_is_reported_in_summary(
     assert (downloads / "broken.pdf").read_text(encoding="utf-8") == "broken"
     assert not (downloads / "文档" / "broken.pdf").exists()
     assert (downloads / "图片" / "photo.png").is_file()
+
+
+def _toml_basic_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def test_cli_custom_rules_and_external_target_from_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    external = tmp_path / "external" / "projects"
+    existing = _write(external / "existing.txt", "keep")
+    _write(downloads / "book.epub", "epub")
+    _write(downloads / "发票-2026.pdf", "invoice")
+    _write(downloads / "photo.jpg", "photo")
+    _write(downloads / "archive.zip", "zip")
+    _write(downloads / "unknown.xyz", "unknown")
+    config = _write(
+        tmp_path / "config.toml",
+        "\n".join(
+            [
+                "[[rules]]",
+                'category = "电子书"',
+                'extensions = [".epub"]',
+                "",
+                "[[rules]]",
+                'category = "发票"',
+                "name_regex = '^发票.*\\.pdf$'",
+                "",
+                "[[rules]]",
+                'category = "项目资料"',
+                'extensions = [".zip"]',
+                f"target = {_toml_basic_string(str(external))}",
+                "",
+            ]
+        ),
+    )
+
+    assert main([str(downloads), "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 4 个文件，跳过 1 个文件" in out
+    assert "book.epub -> 电子书/book.epub" in out
+    assert "发票-2026.pdf -> 发票/发票-2026.pdf" in out
+    assert "photo.jpg -> 图片/photo.jpg" in out
+    assert f"archive.zip -> {external / 'archive.zip'}" in out
+    assert "unknown.xyz：无法识别的文件类型" in out
+    assert (downloads / "电子书" / "book.epub").is_file()
+    assert (downloads / "发票" / "发票-2026.pdf").is_file()
+    assert (downloads / "图片" / "photo.jpg").is_file()
+    assert (external / "archive.zip").read_text(encoding="utf-8") == "zip"
+    assert existing.read_text(encoding="utf-8") == "keep"
+    assert (downloads / "unknown.xyz").read_text(encoding="utf-8") == "unknown"
+    assert not (downloads / "压缩包").exists()
+
+
+def test_cli_use_default_rules_false_keeps_unmatched_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    _write(downloads / "photo.jpg", "photo")
+    config = _write(
+        tmp_path / "config.toml",
+        "\n".join(
+            [
+                "use_default_rules = false",
+                "",
+                "[[rules]]",
+                'category = "PDF文档"',
+                'extensions = [".pdf"]',
+                "",
+            ]
+        ),
+    )
+
+    assert main([str(downloads), "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 1 个文件，跳过 1 个文件" in out
+    assert "report.pdf -> PDF文档/report.pdf" in out
+    assert "photo.jpg：无法识别的文件类型" in out
+    assert (downloads / "PDF文档" / "report.pdf").is_file()
+    assert (downloads / "photo.jpg").read_text(encoding="utf-8") == "photo"
+    assert not (downloads / "图片").exists()
+
+
+def test_cli_invalid_regex_config_reports_error_and_moves_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    config = _write(
+        tmp_path / "config.toml",
+        "\n".join(
+            [
+                "[[rules]]",
+                'category = "发票"',
+                'name_regex = "(unclosed"',
+                "",
+            ]
+        ),
+    )
+
+    assert main([str(downloads), "--config", str(config)]) == 2
+
+    captured = capsys.readouterr()
+    assert "第 1 条规则" in captured.err
+    assert "name_regex 正则非法" in captured.err
+    assert captured.out == ""
+    assert sorted(item.name for item in downloads.iterdir()) == ["report.pdf"]
+
+
+def test_cli_target_directory_error_reports_error_and_moves_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    _write(downloads / "photo.jpg", "photo")
+    blocked = _write(tmp_path / "blocked-target", "not a directory")
+    config = _write(
+        tmp_path / "config.toml",
+        "\n".join(
+            [
+                "use_default_rules = false",
+                "",
+                "[[rules]]",
+                'category = "全部"',
+                'extensions = [".pdf", ".jpg"]',
+                f"target = {_toml_basic_string(str(blocked))}",
+                "",
+            ]
+        ),
+    )
+
+    assert main([str(downloads), "--config", str(config)]) == 2
+
+    captured = capsys.readouterr()
+    assert "无法创建目标目录" in captured.err
+    assert "已被同名非文件夹项占用" in captured.err
+    assert captured.out == ""
+    assert sorted(item.name for item in downloads.iterdir()) == ["photo.jpg", "report.pdf"]
+    assert blocked.read_text(encoding="utf-8") == "not a directory"
+
+
+def test_cli_skip_policy_reports_folder_conflict_text(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    target_dir = downloads / "图片" / "photo.jpg"
+    target_dir.mkdir(parents=True)
+    _write(target_dir / "keep.png", "keep")
+    _write(downloads / "photo.jpg", "new")
+    config = _write(tmp_path / "config.toml", 'conflict_policy = "skip"\n')
+
+    assert main([str(downloads), "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 0 个文件，跳过 1 个文件" in out
+    assert "photo.jpg：目标位置已存在同名文件夹，按跳过策略保留原文件" in out
+    assert (downloads / "photo.jpg").read_text(encoding="utf-8") == "new"
+    assert (target_dir / "keep.png").read_text(encoding="utf-8") == "keep"
+
+
+def test_cli_unreadable_default_config_reports_error_and_moves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    config_dir = tmp_path / "default-config.toml"
+    config_dir.mkdir()
+    monkeypatch.setattr("pouchy.config.default_config_path", lambda: config_dir)
+
+    assert main([str(downloads)]) == 2
+
+    captured = capsys.readouterr()
+    assert "无法读取配置文件" in captured.err
+    assert captured.out == ""
+    assert sorted(item.name for item in downloads.iterdir()) == ["report.pdf"]
