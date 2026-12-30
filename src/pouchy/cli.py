@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from pouchy import __version__
+from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
 from pouchy.organizer import OrganizeResult, organize_directory
 
@@ -23,6 +24,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="要整理的目录；省略时使用当前系统的默认下载目录",
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        metavar="文件",
+        help="配置文件路径；省略时读取用户配置目录下的 pouchy/config.toml（不存在则用默认值）",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -37,7 +44,8 @@ def format_summary(result: OrganizeResult) -> str:
         lines.append("已移动：")
         for record in result.moved:
             relative = record.destination.relative_to(result.root).as_posix()
-            lines.append(f"  {record.source.name} -> {relative}")
+            suffix = "（已覆盖同名文件）" if record.overwritten else ""
+            lines.append(f"  {record.source.name} -> {relative}{suffix}")
     if result.skipped:
         lines.append("已跳过：")
         for skip in result.skipped:
@@ -49,6 +57,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     """命令行主入口：执行一次整理并输出摘要。"""
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+
     root = args.path if args.path is not None else default_download_dir()
     if not root.exists():
         print(f"错误：整理目录不存在：{root}", file=sys.stderr)
@@ -57,6 +71,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"错误：整理路径不是目录：{root}", file=sys.stderr)
         return 2
 
-    result = organize_directory(root)
+    result = organize_directory(root, conflict_policy=config.conflict_policy)
     print(format_summary(result))
     return 0
