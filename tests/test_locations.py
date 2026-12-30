@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from pouchy.locations import default_download_dir
 
 
@@ -55,6 +57,37 @@ def test_linux_ignores_user_dirs_without_download_entry(tmp_path: Path) -> None:
     config = tmp_path / "xdg-config"
     config.mkdir()
     (config / "user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/Desktop"\n', encoding="utf-8")
+
+    result = default_download_dir(
+        system="linux",
+        home=tmp_path / "home",
+        env={"XDG_CONFIG_HOME": str(config)},
+    )
+
+    assert result == tmp_path / "home" / "Downloads"
+
+
+@pytest.mark.parametrize("value", ["$HOME/", "$HOME", "$HOME/."])
+def test_linux_home_as_xdg_download_dir_falls_back_to_downloads(tmp_path: Path, value: str) -> None:
+    config = tmp_path / "xdg-config"
+    config.mkdir()
+    (config / "user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{value}"\n', encoding="utf-8")
+
+    result = default_download_dir(
+        system="linux",
+        home=tmp_path / "home",
+        env={"XDG_CONFIG_HOME": str(config)},
+    )
+
+    assert result == tmp_path / "home" / "Downloads"
+
+
+def test_linux_non_utf8_user_dirs_falls_back_to_downloads(tmp_path: Path) -> None:
+    config = tmp_path / "xdg-config"
+    config.mkdir()
+    (config / "user-dirs.dirs").write_bytes(
+        b'# \xff\xfe non-utf8 comment\nXDG_DOWNLOAD_DIR="$HOME/CustomDownloads"\n'
+    )
 
     result = default_download_dir(
         system="linux",
