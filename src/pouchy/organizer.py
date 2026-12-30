@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -190,7 +191,7 @@ def _move_file(source: Path, destination: Path, *, overwrite: bool) -> None:
         return
     try:
         # 同一文件系统：保持原有原子替换路径，失败时不会先删掉已有目标文件。
-        os.replace(source, destination)
+        _replace_file(source, destination)
     except OSError as exc:
         if not _is_cross_device_error(exc):
             raise
@@ -205,7 +206,7 @@ def _overwrite_across_devices(source: Path, destination: Path) -> None:
     """跨文件系统覆盖：在目标目录写临时副本，原子替换目标后再删除源文件。"""
     temp_path = _copy_to_target_temp(source, destination)
     try:
-        os.replace(temp_path, destination)
+        _replace_file(temp_path, destination)
     except OSError as exc:
         cleanup_note = _remove_temp_after_failure(temp_path)
         raise OSError(
@@ -213,7 +214,7 @@ def _overwrite_across_devices(source: Path, destination: Path) -> None:
             f"跨文件系统覆盖失败：无法替换目标 {destination}：{_error_detail(exc)}{cleanup_note}",
         ) from exc
     try:
-        source.unlink()
+        _unlink_file(source)
     except OSError as exc:
         raise OSError(
             exc.errno,
@@ -237,8 +238,20 @@ def _copy_to_target_temp(source: Path, destination: Path) -> Path:
         ) from exc
     temp_path = Path(temp_name)
     try:
-        os.close(descriptor)
-        with source.open("rb") as source_file, temp_path.open("wb") as temp_file:
+        temp_file = os.fdopen(descriptor, "wb")
+    except OSError as exc:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        cleanup_note = _remove_temp_after_failure(temp_path)
+        raise OSError(
+            exc.errno,
+            f"跨文件系统覆盖失败：无法打开临时文件写入：{_error_detail(exc)}{cleanup_note}",
+        ) from exc
+    try:
+        # 直接写入 mkstemp 返回的 fd，避免关闭后按路径重开的 TOCTOU 窗口。
+        with temp_file, source.open("rb") as source_file:
             shutil.copyfileobj(source_file, temp_file, 1024 * 1024)
             temp_file.flush()
             os.fsync(temp_file.fileno())
@@ -256,9 +269,59 @@ def _error_detail(exc: OSError) -> str:
     return exc.strerror or str(exc)
 
 
+def _clear_readonly(path: Path) -> int | None:
+    """若文件只读，尝试临时去掉只读属性；返回原始权限位以便失败恢复。"""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return None
+    if mode & stat.S_IWRITE:
+        return None
+    try:
+        os.chmod(path, mode | stat.S_IWRITE)
+    except OSError:
+        return None
+    return mode
+
+
+def _restore_mode(path: Path, mode: int | None) -> None:
+    if mode is None:
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _replace_file(source: Path, destination: Path) -> None:
+    """原子替换文件；目标只读时先临时去掉只读属性，替换失败则恢复。"""
+    original_mode: int | None = None
+    if not destination.is_symlink() and destination.is_file():
+        original_mode = _clear_readonly(destination)
+    try:
+        os.replace(source, destination)
+    except OSError:
+        if original_mode is not None and destination.is_file() and not destination.is_symlink():
+            _restore_mode(destination, original_mode)
+        raise
+
+
+def _unlink_file(path: Path, *, missing_ok: bool = False) -> None:
+    """删除文件；只读时先临时去掉只读属性，删除失败则恢复原权限。"""
+    if missing_ok and not path.exists() and not path.is_symlink():
+        return
+    original_mode = None if path.is_symlink() else _clear_readonly(path)
+    try:
+        path.unlink()
+    except OSError:
+        if original_mode is not None and (path.exists() or path.is_symlink()):
+            _restore_mode(path, original_mode)
+        raise
+
+
 def _remove_temp_after_failure(temp_path: Path) -> str:
     try:
-        temp_path.unlink(missing_ok=True)
+        _unlink_file(temp_path, missing_ok=True)
     except OSError as exc:
         return f"；临时文件清理失败：{exc}（{temp_path}）"
     return ""
