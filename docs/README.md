@@ -7,6 +7,7 @@
 | 文档 | 内容 |
 |---|---|
 | [requirements.md](requirements.md) | 需求占位：以飞书版本为准，由飞书写入并同步到本仓库 |
+| [organize.md](organize.md) | 单次整理：用法、默认下载目录、分类与跳过规则、同名冲突 |
 
 仓库整体结构见根目录的 [`STRUCTURE.md`](../STRUCTURE.md)。
 
