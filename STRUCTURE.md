@@ -9,7 +9,7 @@ pouchy/
 ├─ CONTRIBUTING.md                贡献流程；其余规则指向 AGENTS.md
 ├─ SECURITY.md                    漏洞报告渠道、响应时间、PoC 边界
 ├─ STRUCTURE.md                   本文件：仓库文件清单与用途
-├─ pyproject.toml                 工程与工具配置：hatchling 构建、依赖、pouchy 入口、pytest、ruff
+├─ pyproject.toml                 工程与工具配置：hatchling 构建、依赖、pouchy 入口、pytest + coverage（80% 门禁）、ruff
 ├─ .gitignore                     通用忽略规则（含 Python）
 ├─ .gitattributes                 文本与二进制判定、统一 LF
 ├─ .editorconfig                  编辑器格式约定（UTF-8、LF、缩进、去行尾空格）
@@ -32,7 +32,7 @@ pouchy/
    ├─ pull_request_template.md    PR 模板：做了什么 / 为什么 / 怎么验证 / 检查
    ├─ dependabot.yml              依赖更新：github-actions 与 pip 生态
    ├─ workflows/
-   │  └─ ci-python.yml            CI：Python 3.11/3.13 矩阵，ruff 检查 + pytest
+   │  └─ ci-python.yml            CI：Windows/Linux/macOS × Python 3.11/3.13，ruff 检查 + pytest（含覆盖率报告与 80% 门禁）
    └─ ISSUE_TEMPLATE/
       ├─ bug.md                   bug 条目
       ├─ story.md                 story 条目
