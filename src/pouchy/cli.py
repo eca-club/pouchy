@@ -10,9 +10,13 @@ from pathlib import Path
 from pouchy import __version__
 from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
-from pouchy.organizer import OrganizeResult, organize_directory
+from pouchy.organizer import (
+    OrganizeResult,
+    TargetDirectoryError,
+    organize_directory,
+)
 
-DESCRIPTION = "Pouchy 仓鼠管家：把下载目录根目录的文件按类型归档到分类子文件夹。"
+DESCRIPTION = "Pouchy 仓鼠管家：把下载目录根目录的文件按规则归档到目标文件夹。"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,7 +47,10 @@ def format_summary(result: OrganizeResult) -> str:
     if result.moved:
         lines.append("已移动：")
         for record in result.moved:
-            relative = record.destination.relative_to(result.root).as_posix()
+            try:
+                relative = record.destination.relative_to(result.root).as_posix()
+            except ValueError:
+                relative = str(record.destination)
             suffix = "（已覆盖同名文件）" if record.overwritten else ""
             lines.append(f"  {record.source.name} -> {relative}{suffix}")
     if result.skipped:
@@ -71,6 +78,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"错误：整理路径不是目录：{root}", file=sys.stderr)
         return 2
 
-    result = organize_directory(root, conflict_policy=config.conflict_policy)
+    try:
+        result = organize_directory(
+            root, conflict_policy=config.conflict_policy, rules=config.effective_rules()
+        )
+    except TargetDirectoryError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
     print(format_summary(result))
     return 0

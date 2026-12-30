@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import shutil
 import socket
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from pouchy.organizer import (
     REASON_ARIA2,
-    REASON_CATEGORY_BLOCKED,
     REASON_CONFLICT_SKIPPED,
+    REASON_CONFLICT_SKIPPED_DIRECTORY,
     REASON_INCOMPLETE,
-    REASON_MKDIR_FAILED_PREFIX,
     REASON_MOVE_FAILED_PREFIX,
     REASON_OVERWRITE_BLOCKED,
     REASON_UNKNOWN,
+    TargetDirectoryError,
     organize_directory,
 )
+from pouchy.rules import Rule, resolve_rules
 
 
 def _write(path: Path, content: str = "x") -> Path:
@@ -159,18 +161,24 @@ def test_conflict_keeps_original_extension_case(tmp_path: Path) -> None:
     assert (folder / "Photo (1).JPG").read_text(encoding="utf-8") == "new"
 
 
-def test_category_name_blocked_by_file_is_reported_without_moving(tmp_path: Path) -> None:
+def test_target_path_blocked_by_file_raises_and_moves_nothing(tmp_path: Path) -> None:
     blocker = _write(tmp_path / "文档", "i am a file")
     source = _write(tmp_path / "report.pdf", "report")
+    _write(tmp_path / "photo.jpg", "photo")
 
-    result = organize_directory(tmp_path)
+    with pytest.raises(TargetDirectoryError) as exc_info:
+        organize_directory(tmp_path)
 
-    assert result.moved_count == 0
-    assert source.exists()
-    reasons = {skip.path.name: skip.reason for skip in result.skipped}
-    assert reasons["report.pdf"] == REASON_CATEGORY_BLOCKED
-    assert reasons["文档"] == REASON_UNKNOWN
-    assert blocker.is_file()
+    message = str(exc_info.value)
+    assert "无法创建目标目录" in message
+    assert "已被同名非文件夹项占用" in message
+    assert source.read_text(encoding="utf-8") == "report"
+    assert (tmp_path / "photo.jpg").read_text(encoding="utf-8") == "photo"
+    assert blocker.read_text(encoding="utf-8") == "i am a file"
+    files = sorted(
+        item.relative_to(tmp_path).as_posix() for item in tmp_path.rglob("*") if item.is_file()
+    )
+    assert files == ["photo.jpg", "report.pdf", "文档"]
 
 
 def test_repeated_run_is_idempotent_and_returning_file_is_organized_again(tmp_path: Path) -> None:
@@ -300,6 +308,25 @@ def test_skip_policy_keeps_conflicting_file_in_place(tmp_path: Path) -> None:
     assert not (folder / "photo (1).jpg").exists()
 
 
+def test_skip_policy_reports_folder_when_conflict_is_directory(tmp_path: Path) -> None:
+    folder = tmp_path / "图片"
+    target_dir = folder / "photo.jpg"
+    target_dir.mkdir(parents=True)
+    keep = _write(target_dir / "keep.png", "keep")
+    source = _write(tmp_path / "photo.jpg", "new")
+
+    result = organize_directory(tmp_path, conflict_policy="skip")
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert result.skipped[0].path == source
+    assert result.skipped[0].reason == REASON_CONFLICT_SKIPPED_DIRECTORY
+    assert "同名文件夹" in result.skipped[0].reason
+    assert source.read_text(encoding="utf-8") == "new"
+    assert keep.read_text(encoding="utf-8") == "keep"
+    assert target_dir.is_dir()
+
+
 @pytest.mark.parametrize("policy", ["rename", "overwrite", "skip"])
 def test_repeated_run_is_idempotent_for_each_policy(tmp_path: Path, policy: str) -> None:
     source = _write(tmp_path / "report.pdf", "report")
@@ -413,7 +440,7 @@ def test_failed_destination_cleanup_is_reported_in_skip_reason(
         real_unlink(self, *args, **kwargs)
 
     def copy_then_fail(src: str, dst: str, *args: object, **kwargs: object) -> None:
-        Path(dst).write_text("stale", encoding="utf-8")
+        Path(dst).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
         raise PermissionError("无法删除源文件")
 
     monkeypatch.setattr("pouchy.organizer.shutil.move", copy_then_fail)
@@ -423,14 +450,35 @@ def test_failed_destination_cleanup_is_reported_in_skip_reason(
 
     assert result.moved_count == 0
     assert source.exists()
-    assert (tmp_path / "文档" / "broken.pdf").read_text(encoding="utf-8") == "stale"
+    assert (tmp_path / "文档" / "broken.pdf").read_text(encoding="utf-8") == "broken"
     assert "清理失败" in result.skipped[0].reason
 
 
-def test_mkdir_failure_does_not_abort_other_files(
+def test_failed_move_keeps_different_concurrent_destination_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    doc = _write(tmp_path / "report.pdf", "report")
+    source = _write(tmp_path / "broken.pdf", "broken")
+    folder = tmp_path / "文档"
+
+    def write_other_then_fail(src: str, dst: str, *args: object, **kwargs: object) -> None:
+        Path(dst).write_text("written by another process", encoding="utf-8")
+        raise PermissionError("无法移动")
+
+    monkeypatch.setattr("pouchy.organizer.shutil.move", write_other_then_fail)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "broken"
+    assert (folder / "broken.pdf").read_text(encoding="utf-8") == "written by another process"
+    assert "未清理以避免误删" in result.skipped[0].reason
+
+
+def test_target_directory_creation_failure_aborts_before_moving_any_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(tmp_path / "report.pdf", "report")
     _write(tmp_path / "photo.png", "photo")
     real_mkdir = Path.mkdir
 
@@ -441,15 +489,17 @@ def test_mkdir_failure_does_not_abort_other_files(
 
     monkeypatch.setattr(Path, "mkdir", flaky_mkdir)
 
-    result = organize_directory(tmp_path)
+    with pytest.raises(TargetDirectoryError) as exc_info:
+        organize_directory(tmp_path)
 
-    assert result.moved_count == 1
-    assert (tmp_path / "图片" / "photo.png").read_text(encoding="utf-8") == "photo"
-    assert doc.read_text(encoding="utf-8") == "report"
-    assert result.skipped_count == 1
-    assert result.skipped[0].path == doc
-    assert result.skipped[0].reason.startswith(REASON_MKDIR_FAILED_PREFIX)
-    assert "无法创建目录" in result.skipped[0].reason
+    message = str(exc_info.value)
+    assert "无法创建目标目录" in message
+    assert "无法创建目录" in message
+    files = sorted(
+        item.relative_to(tmp_path).as_posix() for item in tmp_path.rglob("*") if item.is_file()
+    )
+    assert files == ["photo.png", "report.pdf"]
+    assert not any((tmp_path / "图片").glob("*"))
     assert not (tmp_path / "文档").exists()
 
 
@@ -474,3 +524,192 @@ def test_overwrite_failure_keeps_existing_target_and_source(
     assert result.skipped[0].path == source
     assert result.skipped[0].reason.startswith(REASON_MOVE_FAILED_PREFIX)
     assert "替换被拒绝" in result.skipped[0].reason
+
+
+def test_unwritable_target_directory_aborts_before_moving_any_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    _write(downloads / "report.pdf", "report")
+    _write(downloads / "photo.jpg", "photo")
+    rules = resolve_rules((Rule(category="外部PDF", extensions=(".pdf",), target=str(external)),))
+    real_mkstemp = tempfile.mkstemp
+
+    def flaky_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+        directory = kwargs.get("dir")
+        if directory is not None and Path(directory) == external:
+            raise PermissionError("目标目录不可写")
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.tempfile.mkstemp", flaky_mkstemp)
+
+    with pytest.raises(TargetDirectoryError) as exc_info:
+        organize_directory(downloads, rules=rules)
+
+    assert "目标目录不可写" in str(exc_info.value)
+    files = sorted(
+        item.relative_to(downloads).as_posix() for item in downloads.rglob("*") if item.is_file()
+    )
+    assert files == ["photo.jpg", "report.pdf"]
+    assert not any(external.iterdir())
+
+
+def test_runtime_target_equal_to_download_root_is_rejected(tmp_path: Path) -> None:
+    _write(tmp_path / "report.pdf", "report")
+    rules = (Rule(category="根目录", extensions=(".pdf",), target=str(tmp_path)),)
+
+    with pytest.raises(TargetDirectoryError, match="目标目录不能是下载目录本身"):
+        organize_directory(tmp_path, rules=rules)
+
+    assert (tmp_path / "report.pdf").read_text(encoding="utf-8") == "report"
+
+
+def test_custom_extension_rule_overrides_default_and_adds_category(tmp_path: Path) -> None:
+    rules = resolve_rules(
+        (
+            Rule(category="PDF文档", extensions=(".pdf",)),
+            Rule(category="电子书", extensions=(".epub",)),
+        )
+    )
+    report = _write(tmp_path / "report.pdf", "pdf")
+    book = _write(tmp_path / "book.epub", "epub")
+    photo = _write(tmp_path / "photo.jpg", "photo")
+
+    result = organize_directory(tmp_path, rules=rules)
+
+    assert result.moved_count == 3
+    assert (tmp_path / "PDF文档" / "report.pdf").read_text(encoding="utf-8") == "pdf"
+    assert not (tmp_path / "文档").exists()
+    assert (tmp_path / "电子书" / "book.epub").read_text(encoding="utf-8") == "epub"
+    assert (tmp_path / "图片" / "photo.jpg").read_text(encoding="utf-8") == "photo"
+    assert not report.exists() and not book.exists() and not photo.exists()
+
+
+def test_custom_regex_rule_matches_filename_and_defaults_are_fallback(tmp_path: Path) -> None:
+    rules = resolve_rules(
+        (
+            Rule(category="发票", name_regex=r"^发票.*\.pdf$"),
+            Rule(category="说明", name_regex=r"^README"),
+        )
+    )
+    invoice = _write(tmp_path / "发票-2026-01.pdf", "invoice")
+    other_invoice = _write(tmp_path / "我的发票.pdf", "other invoice")
+    readme = _write(tmp_path / "README-download", "readme")
+
+    result = organize_directory(tmp_path, rules=rules)
+
+    assert result.moved_count == 3
+    assert (tmp_path / "发票" / "发票-2026-01.pdf").read_text(encoding="utf-8") == "invoice"
+    assert (tmp_path / "文档" / "我的发票.pdf").read_text(encoding="utf-8") == "other invoice"
+    assert (tmp_path / "说明" / "README-download").read_text(encoding="utf-8") == "readme"
+    assert not invoice.exists() and not other_invoice.exists() and not readme.exists()
+
+
+def test_rule_order_first_match_wins(tmp_path: Path) -> None:
+    invoice_rule = Rule(category="发票", name_regex=r"发票")
+    pdf_rule = Rule(category="PDF文档", extensions=(".pdf",))
+    _write(tmp_path / "发票.pdf", "invoice")
+
+    first = organize_directory(
+        tmp_path, rules=resolve_rules((invoice_rule, pdf_rule), use_default_rules=False)
+    )
+
+    assert first.moved[0].destination == tmp_path / "发票" / "发票.pdf"
+    assert not (tmp_path / "PDF文档").exists()
+
+    shutil.move(str(tmp_path / "发票" / "发票.pdf"), str(tmp_path / "发票.pdf"))
+    shutil.rmtree(tmp_path / "发票")
+    second = organize_directory(
+        tmp_path, rules=resolve_rules((pdf_rule, invoice_rule), use_default_rules=False)
+    )
+
+    assert second.moved[0].destination == tmp_path / "PDF文档" / "发票.pdf"
+    assert not (tmp_path / "发票").exists()
+
+
+def test_use_default_rules_false_only_custom_rules_apply(tmp_path: Path) -> None:
+    rules = resolve_rules(
+        (Rule(category="电子书", extensions=(".epub",)),), use_default_rules=False
+    )
+    _write(tmp_path / "book.epub", "epub")
+    photo = _write(tmp_path / "photo.jpg", "photo")
+
+    result = organize_directory(tmp_path, rules=rules)
+
+    assert result.moved_count == 1
+    assert (tmp_path / "电子书" / "book.epub").is_file()
+    assert result.skipped_count == 1
+    assert result.skipped[0].path == photo
+    assert result.skipped[0].reason == REASON_UNKNOWN
+    assert photo.read_text(encoding="utf-8") == "photo"
+    assert not (tmp_path / "图片").exists()
+
+
+def test_custom_relative_target_nested_under_download_dir(tmp_path: Path) -> None:
+    rules = (Rule(category="项目资料", extensions=(".zip",), target="项目/资料"),)
+    _write(tmp_path / "archive.zip", "zip")
+
+    result = organize_directory(tmp_path, rules=rules)
+
+    assert result.moved_count == 1
+    assert (tmp_path / "项目" / "资料" / "archive.zip").read_text(encoding="utf-8") == "zip"
+    assert not (tmp_path / "archive.zip").exists()
+    assert not (tmp_path / "项目资料").exists()
+
+
+def test_custom_absolute_target_outside_is_created_when_missing(tmp_path: Path) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "new-external" / "drop"
+    rules = (Rule(category="电子书", extensions=(".epub",), target=str(external)),)
+    _write(downloads / "book.epub", "epub")
+
+    result = organize_directory(downloads, rules=rules)
+
+    assert result.moved_count == 1
+    assert (external / "book.epub").read_text(encoding="utf-8") == "epub"
+    assert external.is_dir()
+    assert not (downloads / "book.epub").exists()
+
+
+def test_custom_target_outside_takes_over_existing_folder_without_scanning_it(
+    tmp_path: Path,
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external" / "archive"
+    existing = _write(external / "keep.txt", "keep")
+    nested = _write(external / "nested" / "inside.pdf", "inside")
+    rules = (Rule(category="项目资料", extensions=(".zip",), target=str(external)),)
+    _write(downloads / "archive.zip", "zip")
+
+    result = organize_directory(downloads, rules=rules)
+
+    assert result.moved_count == 1
+    assert (external / "archive.zip").read_text(encoding="utf-8") == "zip"
+    assert not (downloads / "archive.zip").exists()
+    assert existing.read_text(encoding="utf-8") == "keep"
+    assert nested.read_text(encoding="utf-8") == "inside"
+    assert sorted(
+        item.relative_to(external).as_posix() for item in external.rglob("*") if item.is_file()
+    ) == ["archive.zip", "keep.txt", "nested/inside.pdf"]
+
+
+def test_custom_target_conflict_uses_configured_conflict_policy(tmp_path: Path) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    old = _write(external / "archive.zip", "old")
+    _write(downloads / "archive.zip", "new")
+    rules = (Rule(category="项目资料", extensions=(".zip",), target=str(external)),)
+
+    result = organize_directory(downloads, rules=rules)
+
+    assert result.moved_count == 1
+    assert result.moved[0].destination == external / "archive (1).zip"
+    assert old.read_text(encoding="utf-8") == "old"
+    assert (external / "archive (1).zip").read_text(encoding="utf-8") == "new"
