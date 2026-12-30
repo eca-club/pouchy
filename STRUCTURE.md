@@ -19,14 +19,21 @@ pouchy/
 │  └─ pouchy/
 │     ├─ __init__.py              包元数据：版本号
 │     ├─ __main__.py              支持 python -m pouchy 运行
-│     └─ cli.py                   命令行入口：--version 与帮助
+│     ├─ categories.py            内置分类规则：扩展名到分类文件夹
+│     ├─ locations.py             识别 Windows / Linux / macOS 默认下载目录
+│     ├─ organizer.py             单次整理：跳过规则、同名冲突与移动
+│     └─ cli.py                   命令行入口：整理目录、摘要输出、--version 与帮助
 │
 ├─ tests/
-│  └─ test_cli.py                 命令行冒烟测试（版本、帮助）
+│  ├─ test_categories.py          分类规则的单元测试
+│  ├─ test_locations.py           三平台默认下载目录识别的单元测试（模拟数据）
+│  ├─ test_organizer.py           整理的集成测试：分类、跳过、冲突、幂等、本地执行
+│  └─ test_cli.py                 命令行测试：默认目录、指定目录、摘要与错误
 │
 ├─ docs/
 │  ├─ README.md                   文档索引与登记约定
-│  └─ requirements.md             需求占位：以飞书版本为准，同步写入本仓库
+│  ├─ requirements.md             需求占位：以飞书版本为准，同步写入本仓库
+│  └─ organize.md                 单次整理：用法、默认目录、分类规则、跳过与冲突
 │
 └─ .github/
    ├─ pull_request_template.md    PR 模板：做了什么 / 为什么 / 怎么验证 / 检查

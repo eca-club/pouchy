@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pouchy"
-description = "Pouchy 仓鼠管家：常驻监控下载目录，把已经下载完成的文件按类型自动归档到分类子文件夹。"
+description = "Pouchy 仓鼠管家：把下载目录根目录的文件按类型归档到分类子文件夹。"
 readme = "README.md"
 requires-python = ">=3.11"
 dynamic = ["version"]
