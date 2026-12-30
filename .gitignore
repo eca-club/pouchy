@@ -156,3 +156,6 @@ TestResults/
 *.tfstate
 *.tfstate.*
 # 注意：.terraform.lock.hcl 应当提交
+
+# ============ 冲刺临时工作树 ============
+docs/sprints/*/.worktree/
