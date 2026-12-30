@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pouchy"
-description = "Pouchy 仓鼠管家：常驻监控下载目录，把已经下载完成的文件按类型自动归档到分类子文件夹。"
+description = "Pouchy 仓鼠管家：把下载目录根目录的文件按类型归档到分类子文件夹。"
 readme = "README.md"
 requires-python = ">=3.11"
 dynamic = ["version"]
@@ -13,6 +13,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-cov>=6.0",
     "ruff>=0.8",
 ]
 
@@ -27,7 +28,14 @@ packages = ["src/pouchy"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --cov=pouchy --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["pouchy"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
 
 [tool.ruff]
 line-length = 100

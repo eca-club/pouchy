@@ -9,7 +9,7 @@ pouchy/
 ├─ CONTRIBUTING.md                贡献流程；其余规则指向 AGENTS.md
 ├─ SECURITY.md                    漏洞报告渠道、响应时间、PoC 边界
 ├─ STRUCTURE.md                   本文件：仓库文件清单与用途
-├─ pyproject.toml                 工程与工具配置：hatchling 构建、依赖、pouchy 入口、pytest、ruff
+├─ pyproject.toml                 工程与工具配置：hatchling 构建、依赖、pouchy 入口、pytest + coverage（80% 门禁）、ruff
 ├─ .gitignore                     通用忽略规则（含 Python）
 ├─ .gitattributes                 文本与二进制判定、统一 LF
 ├─ .editorconfig                  编辑器格式约定（UTF-8、LF、缩进、去行尾空格）
@@ -19,20 +19,32 @@ pouchy/
 │  └─ pouchy/
 │     ├─ __init__.py              包元数据：版本号
 │     ├─ __main__.py              支持 python -m pouchy 运行
-│     └─ cli.py                   命令行入口：--version 与帮助
+│     ├─ categories.py            内置默认分类规则数据：扩展名到分类文件夹
+│     ├─ config.py                用户配置：文件路径、冲突策略、自定义规则解析与校验
+│     ├─ locations.py             识别 Windows / Linux / macOS 默认下载目录
+│     ├─ organizer.py             单次整理：按规则匹配、目标目录预检、冲突策略、失败处理与移动
+│     ├─ rules.py                 分类规则匹配（扩展名/文件名正则）与目标目录解析（供整理与后续监控复用）
+│     └─ cli.py                   命令行入口：整理目录、配置文件、摘要输出、--version 与帮助
 │
 ├─ tests/
-│  └─ test_cli.py                 命令行冒烟测试（版本、帮助）
+│  ├─ test_categories.py          分类规则的单元测试
+│  ├─ test_config.py              配置路径、规则解析、默认值与非法配置的单元测试
+│  ├─ test_locations.py           三平台默认下载目录识别的单元测试（模拟数据，含 XDG 回退）
+│  ├─ test_organizer.py           整理的集成测试：默认/自定义规则、目标目录、跳过、冲突、失败处理、幂等
+│  ├─ test_rules.py               规则匹配、优先级与目标目录解析的单元测试
+│  └─ test_cli.py                 命令行测试：默认/指定目录、自定义规则、配置策略、摘要与错误
 │
 ├─ docs/
 │  ├─ README.md                   文档索引与登记约定
-│  └─ requirements.md             需求占位：以飞书版本为准，同步写入本仓库
+│  ├─ requirements.md             需求占位：以飞书版本为准，同步写入本仓库
+│  ├─ organize.md                 单次整理：用法、默认目录、分类、跳过、托管文件夹、冲突与失败处理
+│  └─ config.md                   配置：文件位置、规则格式与示例、冲突策略、目标目录与校验
 │
 └─ .github/
    ├─ pull_request_template.md    PR 模板：做了什么 / 为什么 / 怎么验证 / 检查
    ├─ dependabot.yml              依赖更新：github-actions 与 pip 生态
    ├─ workflows/
-   │  └─ ci-python.yml            CI：Python 3.11/3.13 矩阵，ruff 检查 + pytest
+   │  ├─ ci-python.yml            CI：PR 与 main/sprint 分支推送跑 Ubuntu × Python 3.11/3.13，ruff + 格式 + pytest（含 80% 覆盖率门禁）
    └─ ISSUE_TEMPLATE/
       ├─ bug.md                   bug 条目
       ├─ story.md                 story 条目
