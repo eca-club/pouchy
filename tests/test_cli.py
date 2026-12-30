@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -11,8 +12,17 @@ from pouchy.cli import main
 
 
 def _write(path: Path, content: str = "x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path
+
+
+@pytest.fixture(autouse=True)
+def _isolated_default_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "pouchy.config.default_config_path",
+        lambda: tmp_path / "missing-user-config.toml",
+    )
 
 
 def test_version_flag_prints_version(capsys: pytest.CaptureFixture[str]) -> None:
@@ -32,6 +42,7 @@ def test_help_flag_prints_usage_with_path_argument(capsys: pytest.CaptureFixture
     assert "usage: pouchy" in out
     assert "Pouchy 仓鼠管家" in out
     assert "默认下载目录" in out
+    assert "--config" in out
 
 
 def test_no_argument_organizes_default_download_dir(
@@ -92,3 +103,143 @@ def test_path_pointing_to_file_returns_error(
     captured = capsys.readouterr()
     assert "不是目录" in captured.err
     assert file_path.is_file()
+
+
+def test_cli_default_policy_renames_when_config_is_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(tmp_path / "文档" / "report.pdf", "existing")
+    _write(tmp_path / "report.pdf", "new")
+
+    assert main([str(tmp_path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 1 个文件，跳过 0 个文件" in out
+    assert "report.pdf -> 文档/report (1).pdf" in out
+    assert (tmp_path / "文档" / "report.pdf").read_text(encoding="utf-8") == "existing"
+    assert (tmp_path / "文档" / "report (1).pdf").read_text(encoding="utf-8") == "new"
+    assert not (tmp_path / "report.pdf").exists()
+
+
+def test_cli_overwrite_policy_from_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _write(tmp_path / "config.toml", 'conflict_policy = "overwrite"\n')
+    downloads = tmp_path / "downloads"
+    _write(downloads / "文档" / "report.pdf", "old")
+    _write(downloads / "文档" / "other.pdf", "other")
+    _write(downloads / "report.pdf", "new")
+
+    assert main([str(downloads), "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 1 个文件，跳过 0 个文件" in out
+    assert "report.pdf -> 文档/report.pdf（已覆盖同名文件）" in out
+    assert (downloads / "文档" / "report.pdf").read_text(encoding="utf-8") == "new"
+    assert (downloads / "文档" / "other.pdf").read_text(encoding="utf-8") == "other"
+    assert not (downloads / "report.pdf").exists()
+
+
+def test_cli_skip_policy_from_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = _write(tmp_path / "config.toml", 'conflict_policy = "skip"\n')
+    downloads = tmp_path / "downloads"
+    _write(downloads / "图片" / "photo.jpg", "old")
+    _write(downloads / "photo.jpg", "new")
+    _write(downloads / "new.png", "png")
+
+    assert main([str(downloads), "--config", str(config)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 1 个文件，跳过 1 个文件" in out
+    assert "new.png -> 图片/new.png" in out
+    assert "photo.jpg：目标位置已存在同名文件，按跳过策略保留原文件" in out
+    assert (downloads / "photo.jpg").read_text(encoding="utf-8") == "new"
+    assert (downloads / "图片" / "photo.jpg").read_text(encoding="utf-8") == "old"
+    assert (downloads / "图片" / "new.png").is_file()
+
+
+@pytest.mark.parametrize(
+    ("config_text", "expected_error"),
+    [
+        ('conflict_policy = "replace"\n', "可选值"),
+        ('conflict_policy = "overwrite"\nextra = true\n', "未知配置项"),
+        ("conflict_policy = \n", "TOML"),
+    ],
+)
+def test_cli_invalid_config_reports_error_and_moves_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    config_text: str,
+    expected_error: str,
+) -> None:
+    config = _write(tmp_path / "config.toml", config_text)
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    _write(downloads / "photo.jpg", "photo")
+
+    assert main([str(downloads), "--config", str(config)]) == 2
+
+    captured = capsys.readouterr()
+    assert "错误：" in captured.err
+    assert expected_error in captured.err
+    assert captured.out == ""
+    assert sorted(item.name for item in downloads.iterdir()) == ["photo.jpg", "report.pdf"]
+    assert (downloads / "report.pdf").read_text(encoding="utf-8") == "report"
+    assert (downloads / "photo.jpg").read_text(encoding="utf-8") == "photo"
+
+
+def test_cli_non_utf8_config_reports_error_and_moves_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_bytes(b'conflict_policy = "\xff"\n')
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+
+    assert main([str(downloads), "--config", str(config)]) == 2
+
+    captured = capsys.readouterr()
+    assert "UTF-8" in captured.err
+    assert captured.out == ""
+    assert sorted(item.name for item in downloads.iterdir()) == ["report.pdf"]
+
+
+def test_cli_missing_explicit_config_reports_error_and_moves_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    missing_config = tmp_path / "missing.toml"
+
+    assert main([str(downloads), "--config", str(missing_config)]) == 2
+
+    captured = capsys.readouterr()
+    assert "配置文件不存在" in captured.err
+    assert captured.out == ""
+    assert sorted(item.name for item in downloads.iterdir()) == ["report.pdf"]
+
+
+def test_cli_move_failure_is_reported_in_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "broken.pdf", "broken")
+    _write(downloads / "photo.png", "photo")
+    real_move = shutil.move
+
+    def flaky_move(src: str, dst: str, *args: object, **kwargs: object) -> object:
+        if Path(src).name == "broken.pdf":
+            raise PermissionError("目标不可写")
+        return real_move(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.shutil.move", flaky_move)
+
+    assert main([str(downloads)]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 1 个文件，跳过 1 个文件" in out
+    assert "broken.pdf：移动失败：" in out
+    assert "目标不可写" in out
+    assert (downloads / "broken.pdf").read_text(encoding="utf-8") == "broken"
+    assert not (downloads / "文档" / "broken.pdf").exists()
+    assert (downloads / "图片" / "photo.png").is_file()

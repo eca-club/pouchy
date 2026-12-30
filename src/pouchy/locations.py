@@ -81,15 +81,23 @@ def _xdg_download_dir(home: Path, env: Mapping[str, str]) -> Path:
     value = _read_xdg_download_value(config_dir / "user-dirs.dirs")
     if value:
         expanded = value.replace("$HOME", str(home))
-        if expanded:
-            return Path(expanded)
+        candidate = Path(expanded)
+        # XDG 约定 XDG_DOWNLOAD_DIR="$HOME/" 表示不启用下载目录；不能把家目录当下载目录整理。
+        if expanded and not _same_path(candidate, home):
+            return candidate
     return home / "Downloads"
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    left_key = os.path.normcase(os.path.normpath(str(left)))
+    right_key = os.path.normcase(os.path.normpath(str(right)))
+    return left_key == right_key
 
 
 def _read_xdg_download_value(path: Path) -> str | None:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
     for line in lines:

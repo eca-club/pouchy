@@ -11,7 +11,11 @@ import pytest
 from pouchy.organizer import (
     REASON_ARIA2,
     REASON_CATEGORY_BLOCKED,
+    REASON_CONFLICT_SKIPPED,
     REASON_INCOMPLETE,
+    REASON_MKDIR_FAILED_PREFIX,
+    REASON_MOVE_FAILED_PREFIX,
+    REASON_OVERWRITE_BLOCKED,
     REASON_UNKNOWN,
     organize_directory,
 )
@@ -214,3 +218,259 @@ def test_non_directory_root_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(NotADirectoryError):
         organize_directory(file_path)
+
+
+def test_default_conflict_policy_is_rename(tmp_path: Path) -> None:
+    folder = tmp_path / "文档"
+    existing = _write(folder / "report.pdf", "existing")
+    _write(tmp_path / "report.pdf", "new")
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 1
+    assert result.moved[0].destination == folder / "report (1).pdf"
+    assert result.moved[0].overwritten is False
+    assert existing.read_text(encoding="utf-8") == "existing"
+    assert (folder / "report (1).pdf").read_text(encoding="utf-8") == "new"
+
+
+def test_overwrite_policy_replaces_only_the_same_name_target(tmp_path: Path) -> None:
+    folder = tmp_path / "文档"
+    target = _write(folder / "report.pdf", "old")
+    untouched = _write(folder / "other.pdf", "other old")
+    source = _write(tmp_path / "report.pdf", "new")
+
+    result = organize_directory(tmp_path, conflict_policy="overwrite")
+
+    assert result.moved_count == 1
+    assert result.skipped_count == 0
+    assert result.moved[0].destination == target
+    assert result.moved[0].overwritten is True
+    assert target.read_text(encoding="utf-8") == "new"
+    assert untouched.read_text(encoding="utf-8") == "other old"
+    assert not source.exists()
+
+
+def test_overwrite_policy_moves_non_conflicting_files_normally(tmp_path: Path) -> None:
+    source = _write(tmp_path / "notes.txt", "notes")
+
+    result = organize_directory(tmp_path, conflict_policy="overwrite")
+
+    assert result.moved_count == 1
+    assert result.moved[0].overwritten is False
+    assert (tmp_path / "文档" / "notes.txt").read_text(encoding="utf-8") == "notes"
+    assert not source.exists()
+
+
+def test_overwrite_policy_does_not_replace_a_directory(tmp_path: Path) -> None:
+    folder = tmp_path / "文档"
+    blocker = folder / "report.pdf"
+    blocker.mkdir(parents=True)
+    inner = _write(blocker / "keep.txt", "keep")
+    source = _write(tmp_path / "report.pdf", "new")
+
+    result = organize_directory(tmp_path, conflict_policy="overwrite")
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert result.skipped[0].path == source
+    assert result.skipped[0].reason == REASON_OVERWRITE_BLOCKED
+    assert source.read_text(encoding="utf-8") == "new"
+    assert inner.read_text(encoding="utf-8") == "keep"
+    assert blocker.is_dir()
+
+
+def test_skip_policy_keeps_conflicting_file_in_place(tmp_path: Path) -> None:
+    folder = tmp_path / "图片"
+    existing = _write(folder / "photo.jpg", "old")
+    source = _write(tmp_path / "photo.jpg", "new")
+    other = _write(tmp_path / "new.png", "png")
+
+    result = organize_directory(tmp_path, conflict_policy="skip")
+
+    assert result.moved_count == 1
+    assert result.moved[0].source == other
+    assert (folder / "new.png").read_text(encoding="utf-8") == "png"
+    assert not other.exists()
+    assert source.read_text(encoding="utf-8") == "new"
+    assert existing.read_text(encoding="utf-8") == "old"
+    assert result.skipped_count == 1
+    assert result.skipped[0].path == source
+    assert result.skipped[0].reason == REASON_CONFLICT_SKIPPED
+    assert not (folder / "photo (1).jpg").exists()
+
+
+@pytest.mark.parametrize("policy", ["rename", "overwrite", "skip"])
+def test_repeated_run_is_idempotent_for_each_policy(tmp_path: Path, policy: str) -> None:
+    source = _write(tmp_path / "report.pdf", "report")
+    first = organize_directory(tmp_path, conflict_policy=policy)
+
+    assert first.moved_count == 1
+    archived = tmp_path / "文档" / "report.pdf"
+    assert archived.read_text(encoding="utf-8") == "report"
+
+    second = organize_directory(tmp_path, conflict_policy=policy)
+
+    assert second.moved_count == 0
+    assert second.skipped_count == 0
+
+    shutil.move(str(archived), str(source))
+    third = organize_directory(tmp_path, conflict_policy=policy)
+
+    assert third.moved_count == 1
+    assert archived.read_text(encoding="utf-8") == "report"
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("policy", ["rename", "overwrite", "skip"])
+def test_organize_writes_no_state_or_record_files(tmp_path: Path, policy: str) -> None:
+    _write(tmp_path / "图片" / "photo.jpg", "old")
+    _write(tmp_path / "photo.jpg", "new")
+    _write(tmp_path / "report.pdf", "report")
+
+    organize_directory(tmp_path, conflict_policy=policy)
+
+    expected_files = {
+        "rename": {"图片/photo.jpg", "图片/photo (1).jpg", "文档/report.pdf"},
+        "overwrite": {"图片/photo.jpg", "文档/report.pdf"},
+        "skip": {"图片/photo.jpg", "photo.jpg", "文档/report.pdf"},
+    }[policy]
+    files = {
+        item.relative_to(tmp_path).as_posix() for item in tmp_path.rglob("*") if item.is_file()
+    }
+    dirs = {item.relative_to(tmp_path).as_posix() for item in tmp_path.rglob("*") if item.is_dir()}
+    assert files == expected_files
+    assert dirs == {"图片", "文档"}
+
+
+def test_invalid_conflict_policy_is_rejected_before_moving(tmp_path: Path) -> None:
+    source = _write(tmp_path / "report.pdf", "report")
+
+    with pytest.raises(ValueError, match="冲突策略"):
+        organize_directory(tmp_path, conflict_policy="bogus")
+
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_move_failure_does_not_abort_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = _write(tmp_path / "broken.pdf", "broken")
+    _write(tmp_path / "good.pdf", "good")
+    _write(tmp_path / "photo.png", "photo")
+    real_move = shutil.move
+
+    def flaky_move(src: str, dst: str, *args: object, **kwargs: object) -> object:
+        if Path(src).name == "broken.pdf":
+            raise PermissionError("目标不可写")
+        return real_move(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.shutil.move", flaky_move)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 2
+    assert (tmp_path / "文档" / "good.pdf").read_text(encoding="utf-8") == "good"
+    assert (tmp_path / "图片" / "photo.png").read_text(encoding="utf-8") == "photo"
+    assert broken.read_text(encoding="utf-8") == "broken"
+    assert not (tmp_path / "文档" / "broken.pdf").exists()
+    assert result.skipped_count == 1
+    assert result.skipped[0].path == broken
+    assert result.skipped[0].reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "目标不可写" in result.skipped[0].reason
+
+
+def test_failed_move_cleans_up_destination_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "broken.pdf", "broken")
+    folder = tmp_path / "文档"
+
+    def copy_then_fail(src: str, dst: str, *args: object, **kwargs: object) -> None:
+        Path(dst).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
+        raise PermissionError("无法删除源文件")
+
+    monkeypatch.setattr("pouchy.organizer.shutil.move", copy_then_fail)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "broken"
+    assert not (folder / "broken.pdf").exists()
+    assert result.skipped[0].reason.startswith(REASON_MOVE_FAILED_PREFIX)
+
+
+def test_failed_destination_cleanup_is_reported_in_skip_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "broken.pdf", "broken")
+    real_unlink = Path.unlink
+
+    def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self.name == "broken.pdf" and self.parent.name == "文档":
+            raise PermissionError("清理被拒绝")
+        real_unlink(self, *args, **kwargs)
+
+    def copy_then_fail(src: str, dst: str, *args: object, **kwargs: object) -> None:
+        Path(dst).write_text("stale", encoding="utf-8")
+        raise PermissionError("无法删除源文件")
+
+    monkeypatch.setattr("pouchy.organizer.shutil.move", copy_then_fail)
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert source.exists()
+    assert (tmp_path / "文档" / "broken.pdf").read_text(encoding="utf-8") == "stale"
+    assert "清理失败" in result.skipped[0].reason
+
+
+def test_mkdir_failure_does_not_abort_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _write(tmp_path / "report.pdf", "report")
+    _write(tmp_path / "photo.png", "photo")
+    real_mkdir = Path.mkdir
+
+    def flaky_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        if self.parent == tmp_path and self.name == "文档":
+            raise PermissionError("无法创建目录")
+        real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", flaky_mkdir)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 1
+    assert (tmp_path / "图片" / "photo.png").read_text(encoding="utf-8") == "photo"
+    assert doc.read_text(encoding="utf-8") == "report"
+    assert result.skipped_count == 1
+    assert result.skipped[0].path == doc
+    assert result.skipped[0].reason.startswith(REASON_MKDIR_FAILED_PREFIX)
+    assert "无法创建目录" in result.skipped[0].reason
+    assert not (tmp_path / "文档").exists()
+
+
+def test_overwrite_failure_keeps_existing_target_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "文档"
+    existing = _write(folder / "report.pdf", "old")
+    source = _write(tmp_path / "report.pdf", "new")
+
+    def failing_replace(src: object, dst: object) -> None:
+        raise PermissionError("替换被拒绝")
+
+    monkeypatch.setattr("pouchy.organizer.os.replace", failing_replace)
+
+    result = organize_directory(tmp_path, conflict_policy="overwrite")
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert existing.read_text(encoding="utf-8") == "old"
+    assert source.read_text(encoding="utf-8") == "new"
+    assert result.skipped[0].path == source
+    assert result.skipped[0].reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "替换被拒绝" in result.skipped[0].reason
