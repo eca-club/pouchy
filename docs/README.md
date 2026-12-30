@@ -6,14 +6,9 @@
 
 | 文档 | 内容 |
 |---|---|
-| [requirements.md](requirements.md) | 待填 |
-| [design.md](design.md) | 待填 |
-| [test.md](test.md) | 待填 |
-| [spikes/](spikes/README.md) | 限时实验与结论 |
+| [requirements.md](requirements.md) | 需求占位：以飞书版本为准，由飞书写入并同步到本仓库 |
 
 仓库整体结构见根目录的 [`STRUCTURE.md`](../STRUCTURE.md)。
-
-这三个是空占位：需要就填，用不上就连文件带这一行一起删。
 
 ## 约定
 

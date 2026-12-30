@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pouchy"
+description = "Pouchy 仓鼠管家：常驻监控下载目录，把已经下载完成的文件按类型自动归档到分类子文件夹。"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["version"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+pouchy = "pouchy.cli:main"
+
+[tool.hatch.version]
+path = "src/pouchy/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pouchy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
