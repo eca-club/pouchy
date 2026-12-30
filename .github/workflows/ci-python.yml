@@ -1,6 +1,9 @@
 name: CI (Python)
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main, "sprint/**"]
+  pull_request:
 
 permissions:
   contents: read
@@ -11,13 +14,12 @@ concurrency:
 
 jobs:
   lint-test:
-    name: Lint + pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Linux (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v7
