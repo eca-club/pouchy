@@ -42,7 +42,7 @@ pouchy/
    ├─ pull_request_template.md    PR 模板：做了什么 / 为什么 / 怎么验证 / 检查
    ├─ dependabot.yml              依赖更新：github-actions 与 pip 生态
    ├─ workflows/
-   │  └─ ci-python.yml            CI：Windows/Linux/macOS × Python 3.11/3.13，ruff 检查 + pytest（含覆盖率报告与 80% 门禁）
+   │  └─ ci-python.yml            CI：PR 与 main/sprint 分支推送跑 Ubuntu × Python 3.11/3.13；v* 标签推送跑 Windows/Linux/macOS × 3.11/3.13；均含 ruff、格式检查、pytest 与 80% 覆盖率门禁
    └─ ISSUE_TEMPLATE/
       ├─ bug.md                   bug 条目
       ├─ story.md                 story 条目
