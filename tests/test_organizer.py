@@ -8,6 +8,7 @@ import shutil
 import socket
 import stat
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -659,6 +660,154 @@ def test_cross_device_move_copy_failure_cleans_owned_placeholder(
     reason = result.skipped[0].reason
     assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
     assert "No space left on device" in reason
+
+
+def _patch_fake_symlink(
+    monkeypatch: pytest.MonkeyPatch,
+    source: Path,
+    *,
+    target: str = "linked-target",
+    creation_error: OSError | None = None,
+) -> list[tuple[str, Path]]:
+    """用普通标记文件模拟符号链接，避免测试依赖平台的创建链接权限。"""
+    calls: list[tuple[str, Path]] = []
+    fake_stats: dict[Path, object] = {}
+    real_is_symlink = Path.is_symlink
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+
+    def fake_is_symlink(self: Path) -> bool:
+        if self == source or self in fake_stats:
+            return True
+        return real_is_symlink(self)
+
+    def fake_symlink(link_target: str, dst: object, *args: object, **kwargs: object) -> None:
+        path = Path(dst)
+        calls.append((link_target, path))
+        if creation_error is not None:
+            raise creation_error
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(errno.EEXIST, "File exists", str(path))
+        path.write_text(link_target, encoding="utf-8")
+        info = real_lstat(path)
+        fake_stats[path] = types.SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777,
+            st_dev=info.st_dev,
+            st_ino=info.st_ino,
+            st_size=len(link_target.encode("utf-8")),
+            st_mtime_ns=info.st_mtime_ns,
+        )
+
+    def fake_lstat(path: object, *args: object, **kwargs: object) -> object:
+        if isinstance(path, (str, os.PathLike)):
+            fake_path = Path(path)
+            if fake_path in fake_stats:
+                return fake_stats[fake_path]
+        return real_lstat(path, *args, **kwargs)
+
+    def fake_readlink(path: object) -> str:
+        if Path(path) == source:
+            return target
+        return real_readlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+    monkeypatch.setattr("pouchy.organizer.os.lstat", fake_lstat)
+    monkeypatch.setattr("pouchy.organizer.os.readlink", fake_readlink)
+    monkeypatch.setattr("pouchy.organizer.os.symlink", fake_symlink)
+    return calls
+
+
+def test_cross_device_move_preserves_symlink_without_copying_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "link.pdf", "payload")
+    destination = tmp_path / "文档" / "link.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    calls = _patch_fake_symlink(monkeypatch, source, target="real-target.pdf")
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 1
+    assert result.skipped_count == 0
+    assert calls == [("real-target.pdf", destination)]
+    assert not source.exists()
+    assert destination.read_text(encoding="utf-8") == "real-target.pdf"
+
+
+def test_cross_device_symlink_move_does_not_overwrite_existing_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "link.pdf", "payload")
+    destination = tmp_path / "文档" / "link.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    calls = _patch_fake_symlink(monkeypatch, source, target="real-target.pdf")
+    fake_readlink = os.readlink
+
+    def racing_readlink(path: object) -> str:
+        if Path(path) == source:
+            # 另一进程在路径选择之后、创建链接之前放下同名项。
+            destination.write_text("keep", encoding="utf-8")
+        return fake_readlink(path)
+
+    monkeypatch.setattr("pouchy.organizer.os.readlink", racing_readlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert calls == [("real-target.pdf", destination)]
+    assert source.read_text(encoding="utf-8") == "payload"
+    assert destination.read_text(encoding="utf-8") == "keep"
+    assert result.skipped[0].reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "未覆盖" in result.skipped[0].reason
+
+
+def test_cross_device_symlink_creation_failure_keeps_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "link.pdf", "payload")
+    destination = tmp_path / "文档" / "link.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    calls = _patch_fake_symlink(
+        monkeypatch,
+        source,
+        target="real-target.pdf",
+        creation_error=PermissionError("无法创建符号链接"),
+    )
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert calls == [("real-target.pdf", destination)]
+    assert source.read_text(encoding="utf-8") == "payload"
+    assert not destination.exists()
+    assert "无法创建符号链接" in result.skipped[0].reason
+
+
+def test_cross_device_symlink_move_cleans_up_owned_link_after_source_unlink_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "link.pdf", "payload")
+    destination = tmp_path / "文档" / "link.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    _patch_fake_symlink(monkeypatch, source, target="real-target.pdf")
+    real_unlink = Path.unlink
+
+    def failing_source_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            raise PermissionError("无法删除源链接")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_source_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "payload"
+    assert not destination.exists()
+    assert "无法删除源链接" in result.skipped[0].reason
 
 
 def test_failed_move_keeps_identical_concurrent_destination_file(

@@ -219,6 +219,9 @@ def _move_without_overwrite(source: Path, destination: Path) -> None:
     except OSError as exc:
         if not _is_cross_device_error(exc):
             raise
+    if source.is_symlink():
+        _move_symlink_across_devices(source, destination)
+        return
     try:
         descriptor = os.open(
             destination,
@@ -251,6 +254,23 @@ def _move_without_overwrite(source: Path, destination: Path) -> None:
         raise
 
 
+def _move_symlink_across_devices(source: Path, destination: Path) -> None:
+    """跨盘移动符号链接：保留链接本身，不复制链接指向的内容。"""
+    link_target = os.readlink(source)
+    try:
+        os.symlink(link_target, destination)
+    except FileExistsError as exc:
+        raise OSError(exc.errno, f"目标位置已存在同名项，未覆盖：{destination}") from exc
+    fingerprint = _path_fingerprint(os.lstat(destination))
+    try:
+        _unlink_file(source)
+    except OSError as exc:
+        note = _remove_owned_destination(destination, fingerprint, expect_symlink=True)
+        if note:
+            raise OSError(f"{exc}{note}") from exc
+        raise
+
+
 def _copy_into_open_file(source: Path, destination: Path, descriptor: int) -> None:
     """把源文件内容写入本次独占创建的目标文件，再复制元数据。"""
     with os.fdopen(descriptor, "wb", closefd=False) as target_file:
@@ -262,12 +282,17 @@ def _copy_into_open_file(source: Path, destination: Path, descriptor: int) -> No
 
 
 def _file_fingerprint(descriptor: int) -> tuple[int, int, int, int]:
-    info = os.fstat(descriptor)
     # 不包含 st_ctime_ns：Windows 上关闭最后一个句柄会更新该时间，无法用于跨关闭比较。
+    return _path_fingerprint(os.fstat(descriptor))
+
+
+def _path_fingerprint(info: os.stat_result) -> tuple[int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _remove_owned_destination(destination: Path, fingerprint: tuple[int, int, int, int]) -> str:
+def _remove_owned_destination(
+    destination: Path, fingerprint: tuple[int, int, int, int], *, expect_symlink: bool = False
+) -> str:
     """只删除仍与本次创建的副本一致的目标；被替换或改写时保留并返回说明。"""
     try:
         current = os.lstat(destination)
@@ -275,15 +300,10 @@ def _remove_owned_destination(destination: Path, fingerprint: tuple[int, int, in
         return ""
     except OSError as exc:
         return f"；目标处残留文件清理失败：{exc}"
-    if not stat.S_ISREG(current.st_mode):
+    expected_kind = stat.S_ISLNK if expect_symlink else stat.S_ISREG
+    if not expected_kind(current.st_mode):
         return "；目标处已存在非本次移动创建的同名项，未清理以避免误删"
-    current_fingerprint = (
-        current.st_dev,
-        current.st_ino,
-        current.st_size,
-        current.st_mtime_ns,
-    )
-    if current_fingerprint != fingerprint:
+    if _path_fingerprint(current) != fingerprint:
         return "；目标处已存在非本次移动创建的或已被其他进程改写的同名项，未清理以避免误删"
     try:
         _unlink_file(destination)
