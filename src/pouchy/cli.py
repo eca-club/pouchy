@@ -10,7 +10,7 @@ from pathlib import Path
 from pouchy import __version__, logs
 from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
-from pouchy.notify import notify_result
+from pouchy.notify import NotificationDispatcher, notify_result
 from pouchy.organizer import (
     OrganizeResult,
     RootDirectoryError,
@@ -147,9 +147,9 @@ def format_summary(result: OrganizeResult) -> str:
 
 
 def _record_result(result: OrganizeResult) -> None:
-    """把整理结果写入日志并发送通知。
+    """单次整理：把整理结果写入日志并同步发送通知。
 
-    日志与通知都是附加能力：任何失败都静默跳过，不能中断整理或常驻监控。
+    日志与通知都是附加能力：任何失败都静默跳过，不能中断整理。
     """
     try:
         logs.log_result(result)
@@ -211,9 +211,18 @@ def _run_watch(args: argparse.Namespace) -> int:
     def show_start() -> None:
         print(f"正在监控：{root}（按 Ctrl+C 停止）", flush=True)
 
+    dispatcher = NotificationDispatcher()
+
     def show_result(result: OrganizeResult) -> None:
         print(format_summary(result), flush=True)
-        _record_result(result)
+        try:
+            logs.log_result(result)
+        except Exception:
+            pass  # 日志写入失败不中断监控
+        try:
+            dispatcher.submit(result)
+        except Exception:
+            pass  # 通知入队失败不中断监控
 
     def show_error(exc: Exception) -> None:
         print(f"错误：{exc}（将继续监控）", file=sys.stderr, flush=True)
@@ -233,6 +242,8 @@ def _run_watch(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("已停止常驻监控。")
         return 0
+    finally:
+        dispatcher.close()
     return 0
 
 

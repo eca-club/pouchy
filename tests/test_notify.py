@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +12,9 @@ import pytest
 
 from pouchy.notify import (
     NOTIFICATION_TITLE,
+    NOTIFY_THREAD_NAME,
     NOTIFY_TIMEOUT_SECONDS,
+    NotificationDispatcher,
     build_summary,
     notify_result,
     send_notification,
@@ -246,3 +250,77 @@ def test_notify_result_swallows_sender_errors(
     monkeypatch.setattr("pouchy.notify.send_notification", failing_send)
 
     assert notify_result(_result(tmp_path)) is False
+
+
+def _wait_until(predicate: Any, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return bool(predicate())
+
+
+def _notification_threads_alive() -> bool:
+    return any(
+        thread.name == NOTIFY_THREAD_NAME and thread.is_alive() for thread in threading.enumerate()
+    )
+
+
+def test_dispatcher_sends_in_background_and_continues_after_sender_error(
+    tmp_path: Path,
+) -> None:
+    result = _result(tmp_path)
+    sent: list[tuple[str, str]] = []
+
+    def flaky_sender(title: str, message: str) -> bool:
+        sent.append((title, message))
+        if len(sent) == 1:
+            raise RuntimeError("第一条通知发送失败")
+        return True
+
+    dispatcher = NotificationDispatcher(sender=flaky_sender)
+    assert dispatcher.submit(result) is True
+    assert dispatcher.submit(result) is True
+    assert _wait_until(lambda: len(sent) == 2), "后台线程没有继续发送后续通知"
+    assert sent == [build_summary(result), build_summary(result)]
+
+    dispatcher.close()
+    assert _wait_until(lambda: not _notification_threads_alive()), "通知线程没有退出"
+
+
+def test_dispatcher_drops_when_queue_full_or_closed_and_does_not_wait_for_blocked_sender(
+    tmp_path: Path,
+) -> None:
+    result = _result(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_sender(title: str, message: str) -> bool:
+        started.set()
+        release.wait(10)
+        return True
+
+    dispatcher = NotificationDispatcher(sender=blocking_sender, max_pending=1)
+    try:
+        assert dispatcher.submit(result) is True
+        assert started.wait(2.0), "后台通知线程没有开始发送"
+        assert dispatcher.submit(result) is True
+        assert dispatcher.submit(result) is False
+
+        close_started = time.monotonic()
+        dispatcher.close(timeout=0.05)
+        assert time.monotonic() - close_started < 1.0
+        assert dispatcher.submit(result) is False
+    finally:
+        release.set()
+    assert _wait_until(lambda: not _notification_threads_alive()), "通知线程释放后没有退出"
+
+
+def test_dispatcher_ignores_unsummarizable_results(tmp_path: Path) -> None:
+    dispatcher = NotificationDispatcher()
+    try:
+        assert dispatcher.submit(object()) is False  # type: ignore[arg-type]
+    finally:
+        dispatcher.close()
+    assert not _notification_threads_alive()

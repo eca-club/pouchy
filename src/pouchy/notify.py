@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -20,6 +22,8 @@ from pouchy.organizer import REASON_MOVE_FAILED_PREFIX, OrganizeResult
 
 NOTIFICATION_TITLE = "Pouchy 整理完成"
 NOTIFY_TIMEOUT_SECONDS = 5
+DEFAULT_NOTIFICATION_QUEUE_LIMIT = 16
+NOTIFY_THREAD_NAME = "pouchy-notify"
 
 _WINDOWS_TOAST_SCRIPT = "; ".join(
     [
@@ -99,6 +103,70 @@ def send_notification(
     except Exception:
         # 通知只是附加能力：找不到程序、超时、权限或系统不支持都静默降级，不影响整理。
         return False
+
+
+class NotificationDispatcher:
+    """在后台守护线程中异步发送整理通知，``submit`` 不阻塞调用方。
+
+    通知按提交顺序串行发送；发送异常静默忽略。待发送队列最多保留
+    ``max_pending`` 条，超出时丢弃新通知。``close`` 只做短暂等待，
+    即使发送线程正卡在通知程序上，也不会阻塞进程退出。
+    """
+
+    def __init__(
+        self,
+        *,
+        sender: Callable[[str, str], Any] | None = None,
+        max_pending: int = DEFAULT_NOTIFICATION_QUEUE_LIMIT,
+    ) -> None:
+        self._sender = sender
+        self._max_pending = max(1, max_pending)
+        self._queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def submit(self, result: OrganizeResult) -> bool:
+        """把整理结果排入后台通知队列；队列已满或已关闭时返回 ``False``。"""
+        try:
+            title, message = build_summary(result)
+        except Exception:
+            return False
+        with self._lock:
+            if self._stop.is_set() or self._queue.qsize() >= self._max_pending:
+                return False
+            self._queue.put_nowait((title, message))
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name=NOTIFY_THREAD_NAME, daemon=True
+                )
+                self._thread.start()
+        return True
+
+    def _run(self) -> None:
+        while True:
+            try:
+                title, message = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                if self._stop.is_set():
+                    return
+                continue
+            try:
+                sender = send_notification if self._sender is None else self._sender
+                sender(title, message)
+            except Exception:
+                pass  # 通知是附加能力：发送失败或异常都静默跳过
+
+    def close(self, *, timeout: float = 0.2) -> None:
+        """停止接收新通知并短暂等待后台线程；线程是守护线程，不会被卡住而阻止退出。"""
+        with self._lock:
+            self._stop.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            try:
+                thread.join(timeout)
+            except RuntimeError:
+                pass  # 线程未能启动时无需等待
 
 
 def _notification_command(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ import pytest
 from pouchy import logs as logs_module
 from pouchy.cli import main
 from pouchy.logs import ACTION_FAIL, ACTION_MOVE, ACTION_SKIP, read_recent
-from pouchy.notify import NOTIFICATION_TITLE, build_summary
+from pouchy.notify import NOTIFICATION_TITLE, NOTIFY_THREAD_NAME, build_summary
 from pouchy.organizer import (
     REASON_MOVE_FAILED_PREFIX,
     REASON_UNKNOWN,
@@ -26,6 +27,21 @@ def _write(path: Path, content: str = "x") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def _wait_until(predicate: Any, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return bool(predicate())
+
+
+def _notification_threads_alive() -> bool:
+    return any(
+        thread.name == NOTIFY_THREAD_NAME and thread.is_alive() for thread in threading.enumerate()
+    )
 
 
 def _run_fast_watch(monkeypatch: pytest.MonkeyPatch, run: Any) -> None:
@@ -149,7 +165,7 @@ def test_watch_records_move_skip_failure_and_notifies_each_result(
     assert "SECRET-UNKNOWN" not in raw
     assert "SECRET-BROKEN" not in raw
 
-    assert len(sent) == 4
+    assert _wait_until(lambda: len(sent) == 4), "常驻通知没有在后台发送完成"
     assert {title for title, _ in sent} == {NOTIFICATION_TITLE}
     bodies = [message for _, message in sent]
     assert any("移动 1 个文件，跳过 0 个文件" in body for body in bodies)
@@ -224,9 +240,85 @@ def test_watch_continues_after_log_and_notification_failures(
     assert sorted(processed) == ["first.pdf", "second.pdf"]
 
     assert len(log_attempts) == 2
-    assert len(notify_attempts) == 2
+    assert _wait_until(lambda: len(notify_attempts) == 2), "常驻通知没有在后台发送完成"
     persisted = read_recent(20)
     assert len(persisted) == 1
     second_result = log_attempts[1]
     assert persisted[0].path == str(second_result.moved[0].source)
     assert notify_attempts[1] == build_summary(second_result)
+
+
+def test_watch_slow_notification_does_not_delay_discovery_or_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "first.pdf", "one")
+    started = threading.Event()
+    release = threading.Event()
+    attempts: list[tuple[str, str]] = []
+
+    def blocking_send(title: str, message: str) -> bool:
+        attempts.append((title, message))
+        started.set()
+        release.wait(10)
+        return True
+
+    monkeypatch.setattr("pouchy.notify.send_notification", blocking_send)
+    processed: list[str] = []
+
+    def fake_organizer(root: Path, **kwargs: Any) -> OrganizeResult:
+        name = kwargs["only"][0]
+        processed.append(name)
+        source = root / name
+        destination = root / "文档" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(destination)
+        return OrganizeResult(
+            root=root, moved=(MoveRecord(source=source, destination=destination),)
+        )
+
+    def fake_watch_directory(root: Path, **kwargs: Any) -> None:
+        kwargs["on_start"]()
+        stop = threading.Event()
+        report_result = kwargs["on_result"]
+
+        def on_result(result: OrganizeResult) -> None:
+            report_result(result)
+            if sorted(processed) == ["first.pdf", "second.pdf"]:
+                stop.set()
+
+        watcher = Watcher(
+            root,
+            poll_interval=0.01,
+            settle_seconds=0.02,
+            max_workers=1,
+            organizer=fake_organizer,
+            on_result=on_result,
+            on_error=kwargs["on_error"],
+        )
+        watcher.run(stop)
+
+    monkeypatch.setattr("pouchy.cli.watch_directory", fake_watch_directory)
+    codes: list[int] = []
+    cli_thread = threading.Thread(
+        target=lambda: codes.append(main(["watch", str(downloads)])), daemon=True
+    )
+    started_at = time.monotonic()
+    cli_thread.start()
+    try:
+        assert started.wait(2.0), "后台通知线程没有开始发送"
+        _write(downloads / "second.pdf", "two")
+        assert _wait_until(lambda: sorted(processed) == ["first.pdf", "second.pdf"]), (
+            "通知发送阻塞时，新文件没有被发现并整理"
+        )
+        cli_thread.join(2.0)
+        assert not cli_thread.is_alive(), "通知阻塞时常驻监控没有正常退出"
+        assert time.monotonic() - started_at < 2.0
+        assert codes == [0]
+    finally:
+        release.set()
+
+    assert _wait_until(lambda: not _notification_threads_alive()), "通知线程在释放后没有退出"
+    out = capsys.readouterr().out
+    assert "second.pdf -> 文档/second.pdf" in out
+    assert len(attempts) == 2
