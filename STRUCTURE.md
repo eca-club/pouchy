@@ -22,8 +22,8 @@ pouchy/
 │     ├─ categories.py            内置默认分类规则数据：扩展名到分类文件夹
 │     ├─ config.py                用户配置：文件路径、冲突策略、自定义规则解析与校验
 │     ├─ locations.py             识别 Windows / Linux / macOS 默认下载目录
-│     ├─ aria2.py                解析 aria2 控制文件的 bitfield、总长度与在途分片，供下载完成判定使用
-│     ├─ logs.py                  本地整理日志：平台默认位置、追加、滚动上限、读取最近记录与格式化
+│     ├─ aria2.py                 有界解析 aria2 控制文件的 bitfield、总长度与在途分片，判定下载是否完成
+│     ├─ logs.py                  本地整理日志：平台默认位置、追加、滚动上限、读取最近记录与格式化；含降级提示记录
 │     ├─ notify.py                整理完成后的桌面通知：三平台原生方式、摘要构造、静默降级
 │     ├─ occupancy.py             文件占用检测：Windows / Linux / macOS 适配、保守降级与日志记录器
 │     ├─ organizer.py             单次整理：按规则匹配、完成与占用判定、目标目录预检、冲突策略、失败处理与移动
@@ -38,16 +38,16 @@ pouchy/
 │  ├─ test_categories.py          分类规则的单元测试
 │  ├─ test_config.py              配置路径、规则解析、默认值与非法配置的单元测试
 │  ├─ test_locations.py           三平台默认下载目录识别的单元测试（模拟数据，含 XDG 回退）
-│  ├─ test_logs.py                日志位置、记录字段、滚动上限、读取容错与格式化的单元测试
+│  ├─ test_logs.py                日志位置、记录字段（含降级提示）、滚动上限、读取容错与格式化的单元测试
 │  ├─ test_notify.py              三平台通知命令构造、不可用/失败降级与摘要内容的单元测试
 │  ├─ test_occupancy.py           文件占用检测测试：三平台适配器判定逻辑、降级/受限与轮次复用
 │  ├─ test_organizer.py           整理的集成测试：默认/自定义规则、aria2 完成判定、占用与降级、目标目录、跳过、冲突、失败处理、幂等、文件名筛选
 │  ├─ test_rules.py               规则匹配、优先级与目标目录解析的单元测试
 │  ├─ test_watch.py               常驻监控测试：就绪判定、aria2 与占用等待/释放、降级提示、节流、不阻塞、单实例、重启与回调
 │  ├─ test_autostart.py           开机自启测试：三平台登记/移除/幂等、路径转义、失败处理与平台选择
-│  ├─ test_watch_logs.py          常驻路径接入测试：结果写日志、每次结果发通知、失败不中断监控
+│  ├─ test_watch_logs.py          常驻路径接入测试：结果与降级提示写日志、每次结果发通知、失败不中断监控
 │  ├─ test_cli.py                 命令行测试：默认/指定目录、自定义规则、配置策略、摘要与降级提示、watch / autostart / logs 入口与错误
-│  └─ test_cli_logs.py            命令行测试：logs 子命令、整理结果写入日志与通知接入、降级不阻塞
+│  └─ test_cli_logs.py            命令行测试：logs 子命令、整理结果与降级提示写入日志、通知接入、降级不阻塞
 │
 ├─ docs/
 │  ├─ README.md                   文档索引与登记约定
@@ -56,7 +56,7 @@ pouchy/
 │  ├─ watch.md                    常驻监控：用法、完成判定（aria2/占用）、降级说明、不阻塞监听、单实例、重启与资源占用
 │  ├─ autostart.md                开机自启：三平台登记位置、命令、开关与状态、失败处理与边界
 │  ├─ config.md                   配置：文件位置、规则格式与示例、冲突策略、目标目录与校验
-│  └─ notify-logs.md              通知与日志：平台通知方式与降级、日志位置/字段/滚动、pouchy logs 用法
+│  └─ notify-logs.md              通知与日志：平台通知方式与降级、日志位置/字段/滚动（含降级提示 action=notice）、pouchy logs 用法
 │
 └─ .github/
    ├─ pull_request_template.md    PR 模板：做了什么 / 为什么 / 怎么验证 / 检查
