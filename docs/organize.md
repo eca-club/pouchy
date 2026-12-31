@@ -12,7 +12,7 @@ pouchy --help                 查看帮助
 pouchy --version              查看版本
 ```
 
-`pouchy watch [目录] [--config 文件]` 是常驻监控入口，详见 [watch.md](watch.md)。
+`pouchy watch [目录] [--config 文件]` 是常驻监控入口，详见 [watch.md](watch.md)。子命令名按第一个位置参数识别；目录本身名为 `watch` 时，单次整理请写成 `pouchy ./watch` 或 `pouchy -- watch`，否则会被当作常驻监控子命令。
 
 执行完成后输出整理目录、移动数量、跳过数量，以及每个文件的结果（移动去向或跳过原因，下载目录之外的目标显示完整路径）。退出码：`0` 表示整理完成；`2` 表示配置非法、目标目录无法创建或不可写、目录不存在、路径不是目录或目录不可读。
 
