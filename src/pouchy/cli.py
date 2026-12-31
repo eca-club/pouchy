@@ -28,7 +28,9 @@ COMMANDS_HELP = (
     "  autostart  管理登录后的开机自启（默认关闭）\n"
     "             用法：pouchy autostart status|enable|disable\n"
     "  logs       查看最近的整理日志与日志文件位置\n"
-    "             用法：pouchy logs [-n 条数] [--path]"
+    "             用法：pouchy logs [-n 条数] [--path]\n"
+    "  gui        打开图形化配置编辑器（需要桌面环境与 tkinter）\n"
+    "             用法：pouchy gui [--config 文件]"
 )
 CONFIG_HELP = "配置文件路径；省略时读取用户配置目录下的 pouchy/config.toml（不存在则用默认值）"
 _OPTIONS_WITH_VALUE = ("--config",)
@@ -140,6 +142,30 @@ def _run_logs(argv: Sequence[str]) -> int:
     for entry in entries:
         print(logs.format_entry(entry))
     return 0
+
+
+def build_gui_parser() -> argparse.ArgumentParser:
+    """构造图形化配置编辑器子命令的参数解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="pouchy gui",
+        description=(
+            "打开图形化配置编辑器：查看并修改分类规则、冲突策略等设置，保存前校验输入。"
+            "需要桌面环境与 tkinter；配置文件不存在时从默认值开始，保存时创建。"
+        ),
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        metavar="文件",
+        help=CONFIG_HELP,
+    )
+    return parser
+
+
+def _run_gui(args: argparse.Namespace) -> int:
+    from pouchy.gui import run_gui
+
+    return run_gui(args.config)
 
 
 def format_summary(result: OrganizeResult) -> str:
@@ -300,13 +326,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     """命令行主入口：第一个位置参数是子命令名时分派子命令，否则执行一次整理。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
     position = _first_positional_index(arguments)
-    if position is not None and arguments[position] in ("watch", "autostart", "logs"):
+    if position is not None and arguments[position] in ("watch", "autostart", "logs", "gui"):
         name = arguments[position]
         rest = arguments[:position] + arguments[position + 1 :]
         if name == "watch":
             return _run_watch(build_watch_parser().parse_args(rest))
         if name == "logs":
             return _run_logs(rest)
+        if name == "gui":
+            return _run_gui(build_gui_parser().parse_args(rest))
         return _run_autostart(build_autostart_parser().parse_args(rest))
 
     args = build_parser().parse_args(arguments)
