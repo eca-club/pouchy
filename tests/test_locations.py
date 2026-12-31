@@ -83,6 +83,23 @@ def test_linux_relative_xdg_download_dir_falls_back_to_downloads(
     assert result == tmp_path / "home" / "Downloads"
 
 
+def test_linux_accepts_posix_absolute_xdg_download_dir(tmp_path: Path) -> None:
+    config = tmp_path / "xdg-config"
+    config.mkdir()
+    (config / "user-dirs.dirs").write_text(
+        'XDG_DOWNLOAD_DIR="/srv/downloads"\n',
+        encoding="utf-8",
+    )
+
+    result = default_download_dir(
+        system="linux",
+        home=tmp_path / "home",
+        env={"XDG_CONFIG_HOME": str(config)},
+    )
+
+    assert result == Path("/srv/downloads")
+
+
 def test_linux_ignores_user_dirs_without_download_entry(tmp_path: Path) -> None:
     config = tmp_path / "xdg-config"
     config.mkdir()

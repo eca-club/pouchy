@@ -6,7 +6,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 _WINDOWS_USER_SHELL_FOLDERS = (
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
@@ -87,9 +87,10 @@ def _xdg_download_dir(home: Path, env: Mapping[str, str]) -> Path:
     if value:
         expanded = value.replace("$HOME", str(home))
         candidate = Path(expanded)
-        # 相对路径会跟随进程工作目录解析，只接受展开后的绝对路径；
+        # 相对路径会跟随进程工作目录解析，只接受展开后的绝对路径（含 POSIX 语义）；
         # XDG 约定 XDG_DOWNLOAD_DIR="$HOME/" 表示不启用下载目录；不能把家目录当下载目录整理。
-        if expanded and candidate.is_absolute() and not _same_path(candidate, home):
+        is_absolute = candidate.is_absolute() or PurePosixPath(expanded).is_absolute()
+        if expanded and is_absolute and not _same_path(candidate, home):
             return candidate
     return home / "Downloads"
 
