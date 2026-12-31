@@ -172,7 +172,7 @@ def test_append_entries_rotates_once_when_size_limit_is_reached(tmp_path: Path) 
     assert append_entries([third], path=log_file, max_bytes=10_000) is True
     assert read_recent(10, path=log_file) == [first, second, third]
     assert read_recent(2, path=log_file) == [second, third]
-    assert [item.name for item in tmp_path.iterdir()] == ["pouchy.log", "pouchy.log.1"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["pouchy.log", "pouchy.log.1"]
 
 
 def test_read_recent_fills_from_backup_when_limit_exceeds_current_entries(tmp_path: Path) -> None:
