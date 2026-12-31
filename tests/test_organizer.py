@@ -184,7 +184,7 @@ def test_incomplete_temp_files_and_aria2_controlled_files_are_skipped(tmp_path: 
     controlled = _write(tmp_path / "ubuntu.iso", "payload")
     ready = _write(tmp_path / "ready.mp4", "ready")
 
-    result = organize_directory(tmp_path)
+    result = organize_directory(tmp_path, occupancy=_OccupancyStub(OccupancyState.FREE))
 
     assert result.moved_count == 1
     assert (tmp_path / "视频" / "ready.mp4").read_text(encoding="utf-8") == "ready"

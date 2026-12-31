@@ -262,10 +262,12 @@ def test_procfs_real_open_handle_is_busy_until_closed(tmp_path: Path) -> None:
     target = tmp_path / "locked.pdf"
     target.write_text("data", encoding="utf-8")
     detector = ProcfsOccupancyDetector()
-    assert detector.check(target) == FREE
+    initial = detector.check(target)
+    assert initial.state is OccupancyState.FREE
     with target.open("rb"):
         assert detector.check(target) == BUSY
-    assert detector.check(target) == FREE
+    released = detector.check(target)
+    assert released.state is OccupancyState.FREE
 
 
 # ---------- macOS lsof ----------
