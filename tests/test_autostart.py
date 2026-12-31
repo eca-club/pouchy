@@ -405,6 +405,42 @@ def test_macos_disable_failure_reports_clear_error(tmp_path: Path) -> None:
     assert backend.status().enabled is True
 
 
+@pytest.mark.parametrize(
+    ("backend_class", "relative_path"),
+    [
+        (LinuxAutostart, Path("autostart") / LINUX_DESKTOP_FILENAME),
+        (MacOSAutostart, Path("LaunchAgents") / MACOS_LAUNCH_AGENT_FILENAME),
+    ],
+)
+@pytest.mark.parametrize("error", [PermissionError("拒绝访问"), OSError("读取失败")])
+def test_linux_and_macos_status_read_failure_reports_clear_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_class: type[LinuxAutostart] | type[MacOSAutostart],
+    relative_path: Path,
+    error: OSError,
+) -> None:
+    path = tmp_path / relative_path
+    backend = backend_class(("/usr/bin/python3", "-m", "pouchy", "watch"), path=path)
+    real_stat = Path.stat
+
+    def failing_stat(self: Path, *args: object, **kwargs: object) -> object:
+        if self == path:
+            raise error
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+
+    with pytest.raises(AutostartError) as exc_info:
+        backend.status()
+
+    message = str(exc_info.value)
+    assert "无法读取开机自启项" in message
+    assert str(path) in message
+    assert str(error) in message
+    assert "权限" in message
+
+
 # ---------------------------------------------------------------- factory
 
 

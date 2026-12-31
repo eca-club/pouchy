@@ -205,7 +205,9 @@ def _path_exists(path: Path) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        raise AutostartError(f"无法读取开机自启项 {path}：{exc}") from exc
+        raise AutostartError(
+            f"无法读取开机自启项 {path}：{exc}；请确认当前用户有权限读取该文件"
+        ) from exc
     return True
 
 

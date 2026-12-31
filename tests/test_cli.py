@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from pouchy import __version__
-from pouchy.autostart import AutostartError, AutostartState
+from pouchy.autostart import LINUX_DESKTOP_FILENAME, AutostartError, AutostartState, LinuxAutostart
 from pouchy.cli import main
 from pouchy.organizer import MoveRecord, OrganizeResult, TargetDirectoryError
 from pouchy.watch import InstanceLock, WatchError
@@ -1039,6 +1039,35 @@ def test_autostart_backend_creation_failure_reports_clear_error(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "错误：当前系统不支持开机自启：plan9" in captured.err
+
+
+@pytest.mark.parametrize("error", [PermissionError("拒绝访问"), OSError("读取失败")])
+def test_autostart_status_read_failure_reports_clear_error_in_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: OSError,
+) -> None:
+    path = tmp_path / "配置 目录" / "autostart" / LINUX_DESKTOP_FILENAME
+    backend = LinuxAutostart(("/usr/bin/python3", "-m", "pouchy", "watch"), path=path)
+    monkeypatch.setattr("pouchy.cli.create_autostart", lambda: backend)
+    real_stat = Path.stat
+
+    def failing_stat(self: Path, *args: object, **kwargs: object) -> object:
+        if self == path:
+            raise error
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+
+    assert main(["autostart", "status"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "错误：无法读取开机自启项" in captured.err
+    assert str(path) in captured.err
+    assert str(error) in captured.err
+    assert "权限" in captured.err
 
 
 def test_failed_autostart_enable_does_not_affect_organize(
