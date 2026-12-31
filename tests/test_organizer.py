@@ -13,10 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice
+from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice, limited_notice
 from pouchy.organizer import (
     REASON_ARIA2,
     REASON_ARIA2_INCOMPLETE,
+    REASON_ARIA2_UNCONFIRMED,
     REASON_CONFLICT_SKIPPED,
     REASON_CONFLICT_SKIPPED_DIRECTORY,
     REASON_INCOMPLETE,
@@ -39,8 +40,23 @@ def _write(path: Path, content: str = "x") -> Path:
     return path
 
 
-def _aria2_control(total_length: int, *, piece_length: int = 4) -> bytes:
-    bitfield_length = ((total_length + piece_length - 1) // piece_length + 7) // 8
+def _aria2_control(
+    total_length: int,
+    *,
+    piece_length: int = 4,
+    completed: bool = True,
+    in_flight: int = 0,
+    bitfield: bytes | None = None,
+) -> bytes:
+    piece_count = (total_length + piece_length - 1) // piece_length
+    bitfield_length = (piece_count + 7) // 8
+    if bitfield is None:
+        data = bytearray([0xFF] * bitfield_length if completed else [0] * bitfield_length)
+        remainder = piece_count % 8
+        if completed and remainder:
+            data[-1] = (0xFF << (8 - remainder)) & 0xFF
+        bitfield = bytes(data)
+    assert len(bitfield) == bitfield_length
     return b"".join(
         [
             b"\x00\x01",
@@ -50,19 +66,25 @@ def _aria2_control(total_length: int, *, piece_length: int = 4) -> bytes:
             total_length.to_bytes(8, "big"),
             (0).to_bytes(8, "big"),
             bitfield_length.to_bytes(4, "big"),
-            bytes(bitfield_length),
-            (0).to_bytes(4, "big"),
+            bitfield,
+            in_flight.to_bytes(4, "big"),
         ]
     )
 
 
 class _OccupancyStub:
     def __init__(
-        self, state: OccupancyState, detail: str = "", *, only: set[str] | None = None
+        self,
+        state: OccupancyState,
+        detail: str = "",
+        *,
+        only: set[str] | None = None,
+        limited: bool = False,
     ) -> None:
         self.state = state
         self.detail = detail
         self.only = only
+        self.limited = limited
         self.calls: list[str] = []
 
     def check(self, path: Path) -> OccupancyResult:
@@ -70,7 +92,7 @@ class _OccupancyStub:
         self.calls.append(name)
         if self.only is not None and name not in self.only:
             return OccupancyResult(OccupancyState.FREE)
-        return OccupancyResult(self.state, self.detail)
+        return OccupancyResult(self.state, self.detail, self.limited)
 
 
 def test_organizes_common_categories_from_root(tmp_path: Path) -> None:
@@ -186,8 +208,9 @@ def test_aria2_controlled_file_waits_until_main_size_reaches_recorded_total(
     movie = tmp_path / "movie.mkv"
     movie.write_bytes(b"12345")
     _write(tmp_path / "report.pdf", "report")
+    detector = _OccupancyStub(OccupancyState.FREE)
 
-    result = organize_directory(tmp_path)
+    result = organize_directory(tmp_path, occupancy=detector)
 
     assert [record.source.name for record in result.moved] == ["report.pdf"]
     reasons = {skip.path.name: skip.reason for skip in result.skipped}
@@ -198,7 +221,7 @@ def test_aria2_controlled_file_waits_until_main_size_reaches_recorded_total(
     assert not (tmp_path / "视频").exists()
 
     movie.write_bytes(b"0123456789")
-    second = organize_directory(tmp_path)
+    second = organize_directory(tmp_path, occupancy=detector)
 
     assert [record.source.name for record in second.moved] == ["movie.mkv"]
     assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"0123456789"
@@ -214,10 +237,73 @@ def test_aria2_main_larger_than_recorded_total_is_organized(tmp_path: Path) -> N
     movie = tmp_path / "movie.mkv"
     movie.write_bytes(b"more than five")
 
-    result = organize_directory(tmp_path)
+    result = organize_directory(tmp_path, occupancy=_OccupancyStub(OccupancyState.FREE))
 
     assert [record.source.name for record in result.moved] == ["movie.mkv"]
     assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"more than five"
+    assert control.is_file()
+
+
+def test_aria2_completed_bitfield_without_in_flight_is_organized_when_occupancy_confirmed(
+    tmp_path: Path,
+) -> None:
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=0))
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+
+    result = organize_directory(tmp_path, occupancy=_OccupancyStub(OccupancyState.FREE))
+
+    assert [record.source.name for record in result.moved] == ["movie.mkv"]
+    assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"0123456789"
+    assert control.is_file()
+
+
+def test_aria2_preallocated_size_with_unfinished_bitfield_waits(tmp_path: Path) -> None:
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=False, in_flight=0))
+
+    result = organize_directory(tmp_path, occupancy=_OccupancyStub(OccupancyState.FREE))
+
+    assert result.moved == ()
+    reasons = {skip.path.name: skip.reason for skip in result.skipped}
+    assert reasons["movie.mkv"] == REASON_ARIA2_INCOMPLETE
+    assert movie.read_bytes() == b"0123456789"
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+
+
+def test_aria2_in_flight_pieces_wait_even_when_bitfield_is_complete(tmp_path: Path) -> None:
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=1))
+
+    result = organize_directory(tmp_path, occupancy=_OccupancyStub(OccupancyState.FREE))
+
+    assert result.moved == ()
+    assert result.skipped[0].reason == REASON_ARIA2_INCOMPLETE
+    assert movie.is_file()
+    assert control.is_file()
+
+
+def test_aria2_partial_last_byte_bitfield_waits_until_all_pieces_set(tmp_path: Path) -> None:
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+    control = tmp_path / "movie.mkv.aria2"
+    # total=10、piece_length=4 时为 3 个分片，末字节最高 3 位全部置位才算完成。
+    control.write_bytes(_aria2_control(10, bitfield=b"\xc0"))
+    detector = _OccupancyStub(OccupancyState.FREE)
+
+    waiting = organize_directory(tmp_path, occupancy=detector)
+    assert waiting.moved == ()
+    assert waiting.skipped[0].reason == REASON_ARIA2_INCOMPLETE
+
+    control.write_bytes(_aria2_control(10, bitfield=b"\xe0"))
+    done = organize_directory(tmp_path, occupancy=detector)
+    assert [record.source.name for record in done.moved] == ["movie.mkv"]
     assert control.is_file()
 
 
@@ -242,16 +328,15 @@ def test_aria2_unreadable_control_file_is_skipped_conservatively(
     control = tmp_path / "movie.mkv.aria2"
     control.write_bytes(_aria2_control(10))
     _write(tmp_path / "report.pdf", "report")
-    real_read_bytes = Path.read_bytes
 
-    def failing_read_bytes(self: Path) -> bytes:
-        if self == control:
+    def failing_read_control(path: Path) -> object:
+        if path == control:
             raise PermissionError("拒绝读取控制文件")
-        return real_read_bytes(self)
+        raise AssertionError("只应读取 movie.mkv.aria2")
 
-    monkeypatch.setattr(Path, "read_bytes", failing_read_bytes)
+    monkeypatch.setattr("pouchy.organizer.read_aria2_control", failing_read_control)
 
-    result = organize_directory(tmp_path)
+    result = organize_directory(tmp_path, occupancy=_OccupancyStub(OccupancyState.FREE))
 
     assert [record.source.name for record in result.moved] == ["report.pdf"]
     reasons = {skip.path.name: skip.reason for skip in result.skipped}
@@ -300,8 +385,10 @@ def test_degraded_occupancy_keeps_conservative_checks_and_reports_notice(
     waiting = tmp_path / "movie.mkv"
     waiting.write_bytes(b"12345")
     (tmp_path / "movie.mkv.aria2").write_bytes(_aria2_control(10))
-    reached = tmp_path / "clip.mp4"
-    reached.write_bytes(b"0123456789")
+    # prealloc 场景：主文件大小已等于记录的总长度、bitfield 也已置位，但占用检测降级时
+    # 无法确认文件空闲，仍须按基线保守等待。
+    preallocated = tmp_path / "clip.mp4"
+    preallocated.write_bytes(b"0123456789")
     (tmp_path / "clip.mp4.aria2").write_bytes(_aria2_control(10))
     _write(tmp_path / "download.part", "partial")
     detector = _OccupancyStub(OccupancyState.UNKNOWN, "未找到 lsof 命令")
@@ -309,18 +396,41 @@ def test_degraded_occupancy_keeps_conservative_checks_and_reports_notice(
     result = organize_directory(tmp_path, occupancy=detector)
 
     assert sorted(record.source.name for record in result.moved) == [
-        "clip.mp4",
         "photo.jpg",
         "report.pdf",
     ]
     reasons = {skip.path.name: skip.reason for skip in result.skipped}
-    assert reasons["movie.mkv"] == REASON_ARIA2_INCOMPLETE
+    assert reasons["movie.mkv"] == REASON_ARIA2_UNCONFIRMED
+    assert reasons["clip.mp4"] == REASON_ARIA2_UNCONFIRMED
     assert reasons["download.part"] == REASON_INCOMPLETE
     assert waiting.read_bytes() == b"12345"
-    assert (tmp_path / "视频" / "clip.mp4").read_bytes() == b"0123456789"
+    assert preallocated.read_bytes() == b"0123456789"
+    assert not (tmp_path / "视频").exists()
     assert result.notices == (degraded_notice("未找到 lsof 命令"),)
-    # 多个文件重复检测到同一降级原因，只保留一条说明。
-    assert "movie.mkv" not in detector.calls
+
+
+def test_limited_occupancy_waits_for_aria2_file_and_reports_limited_notice(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path / "report.pdf", "report")
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=0))
+    detector = _OccupancyStub(OccupancyState.FREE, "2 个进程的文件描述符不可读", limited=True)
+
+    result = organize_directory(tmp_path, occupancy=detector)
+
+    assert [record.source.name for record in result.moved] == ["report.pdf"]
+    reasons = {skip.path.name: skip.reason for skip in result.skipped}
+    assert reasons == {
+        "movie.mkv": REASON_ARIA2_UNCONFIRMED,
+        "movie.mkv.aria2": REASON_INCOMPLETE,
+    }
+    assert movie.read_bytes() == b"0123456789"
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+    assert result.notices == (limited_notice("2 个进程的文件描述符不可读"),)
 
 
 def test_assess_file_surfaces_occupancy_state_and_degradation(tmp_path: Path) -> None:
@@ -2199,10 +2309,14 @@ def test_incomplete_reason_is_shared_completion_check(tmp_path: Path) -> None:
     (tmp_path / "archive.zip.aria2").write_bytes(_aria2_control(10))
     reached = _write(tmp_path / "song.mp3", "long enough")
     (tmp_path / "song.mp3.aria2").write_bytes(_aria2_control(5))
+    detector = _OccupancyStub(OccupancyState.FREE)
 
-    assert incomplete_reason(tmp_path, complete) is None
-    assert incomplete_reason(tmp_path, partial) == REASON_INCOMPLETE
-    assert incomplete_reason(tmp_path, movie) == REASON_ARIA2
-    assert incomplete_reason(tmp_path, waiting) == REASON_ARIA2_INCOMPLETE
-    assert incomplete_reason(tmp_path, reached) is None
-    assert incomplete_reason(tmp_path, tmp_path / "UPPER.PART") == REASON_INCOMPLETE
+    assert incomplete_reason(tmp_path, complete, occupancy=detector) is None
+    assert incomplete_reason(tmp_path, partial, occupancy=detector) == REASON_INCOMPLETE
+    assert incomplete_reason(tmp_path, movie, occupancy=detector) == REASON_ARIA2
+    assert incomplete_reason(tmp_path, waiting, occupancy=detector) == REASON_ARIA2_INCOMPLETE
+    assert incomplete_reason(tmp_path, reached, occupancy=detector) is None
+    assert (
+        incomplete_reason(tmp_path, tmp_path / "UPPER.PART", occupancy=detector)
+        == REASON_INCOMPLETE
+    )

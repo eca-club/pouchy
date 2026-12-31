@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice
+from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice, limited_notice
 from pouchy.organizer import (
     REASON_MOVE_FAILED_PREFIX,
     REASON_UNKNOWN,
@@ -46,9 +46,23 @@ def _write(path: Path, content: str = "x") -> Path:
     return path
 
 
-def _aria2_control(total_length: int) -> bytes:
-    piece_length = 4
-    bitfield_length = ((total_length + piece_length - 1) // piece_length + 7) // 8
+def _aria2_control(
+    total_length: int,
+    *,
+    piece_length: int = 4,
+    completed: bool = True,
+    in_flight: int = 0,
+    bitfield: bytes | None = None,
+) -> bytes:
+    piece_count = (total_length + piece_length - 1) // piece_length
+    bitfield_length = (piece_count + 7) // 8
+    if bitfield is None:
+        data = bytearray([0xFF] * bitfield_length if completed else [0] * bitfield_length)
+        remainder = piece_count % 8
+        if completed and remainder:
+            data[-1] = (0xFF << (8 - remainder)) & 0xFF
+        bitfield = bytes(data)
+    assert len(bitfield) == bitfield_length
     return b"".join(
         [
             b"\x00\x01",
@@ -58,19 +72,25 @@ def _aria2_control(total_length: int) -> bytes:
             total_length.to_bytes(8, "big"),
             (0).to_bytes(8, "big"),
             bitfield_length.to_bytes(4, "big"),
-            bytes(bitfield_length),
-            (0).to_bytes(4, "big"),
+            bitfield,
+            in_flight.to_bytes(4, "big"),
         ]
     )
 
 
 class _OccupancyStub:
     def __init__(
-        self, state: OccupancyState, detail: str = "", *, only: set[str] | None = None
+        self,
+        state: OccupancyState,
+        detail: str = "",
+        *,
+        only: set[str] | None = None,
+        limited: bool = False,
     ) -> None:
         self.state = state
         self.detail = detail
         self.only = only
+        self.limited = limited
         self.calls: list[str] = []
 
     def check(self, path: Path) -> OccupancyResult:
@@ -78,7 +98,7 @@ class _OccupancyStub:
         self.calls.append(name)
         if self.only is not None and name not in self.only:
             return OccupancyResult(OccupancyState.FREE)
-        return OccupancyResult(self.state, self.detail)
+        return OccupancyResult(self.state, self.detail, self.limited)
 
 
 def _wait_until(predicate: Callable[[], bool], *, timeout: float = TIMEOUT) -> None:
@@ -342,8 +362,12 @@ def test_aria2_controlled_file_waits_until_control_file_is_removed(
 
 
 def test_aria2_file_waits_until_main_size_reaches_recorded_total(
-    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    detector = _OccupancyStub(OccupancyState.FREE)
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
     control = tmp_path / "movie.mkv.aria2"
     control.write_bytes(_aria2_control(10))
     movie = tmp_path / "movie.mkv"
@@ -364,6 +388,117 @@ def test_aria2_file_waits_until_main_size_reaches_recorded_total(
     _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
     assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"1234567890"
     assert not movie.exists()
+    assert control.is_file()
+    assert errors == []
+
+
+def test_aria2_preallocated_size_with_unfinished_bitfield_waits_then_organizes(
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _OccupancyStub(OccupancyState.FREE)
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=False, in_flight=0))
+    movie = tmp_path / "movie.mkv"
+    # prealloc 默认会把主文件大小提前分配到总长度，不能只看大小。
+    movie.write_bytes(b"0123456789")
+    watcher, results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    time.sleep(FAST_SETTLE * 5)
+    assert movie.read_bytes() == b"0123456789"
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+    assert all(record.source.name != "movie.mkv" for result in results for record in result.moved)
+
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=0))
+    _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
+    assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"0123456789"
+    assert not movie.exists()
+    assert control.is_file()
+    assert errors == []
+
+
+def test_aria2_in_flight_pieces_wait_even_when_bitfield_is_complete(
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _OccupancyStub(OccupancyState.FREE)
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=1))
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+    watcher, results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    time.sleep(FAST_SETTLE * 5)
+    assert movie.is_file()
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+    assert all(record.source.name != "movie.mkv" for result in results for record in result.moved)
+
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=0))
+    _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
+    assert errors == []
+
+
+def test_aria2_preallocated_file_waits_when_occupancy_degraded_then_organizes(
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _OccupancyStub(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=0))
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+    notices: list[str] = []
+    watcher, results, errors = _make_watcher(tmp_path, on_notice=notices.append)
+    watch_runner(watcher)
+
+    time.sleep(FAST_SETTLE * 5)
+    assert movie.read_bytes() == b"0123456789"
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+    assert notices == [degraded_notice("未找到 lsof 命令")]
+    assert all(record.source.name != "movie.mkv" for result in results for record in result.moved)
+
+    detector.state = OccupancyState.FREE
+    _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
+    assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"0123456789"
+    assert control.is_file()
+    assert errors == []
+    assert notices == [degraded_notice("未找到 lsof 命令")]
+
+
+def test_aria2_preallocated_file_waits_when_occupancy_is_limited_then_organizes(
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _OccupancyStub(OccupancyState.FREE, "hidepid=2", limited=True)
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10, completed=True, in_flight=0))
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"0123456789")
+    notices: list[str] = []
+    watcher, results, errors = _make_watcher(tmp_path, on_notice=notices.append)
+    watch_runner(watcher)
+
+    time.sleep(FAST_SETTLE * 5)
+    assert movie.is_file()
+    assert not (tmp_path / "视频").exists()
+    assert notices == [limited_notice("hidepid=2")]
+    assert all(record.source.name != "movie.mkv" for result in results for record in result.moved)
+
+    detector.limited = False
+    _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
     assert control.is_file()
     assert errors == []
 
@@ -446,6 +581,9 @@ def test_degraded_occupancy_notice_is_reported_once_and_conservative_checks_rema
     waiting = tmp_path / "movie.mkv"
     waiting.write_bytes(b"12345")
     (tmp_path / "movie.mkv.aria2").write_bytes(_aria2_control(10))
+    preallocated = tmp_path / "clip.mp4"
+    preallocated.write_bytes(b"0123456789")
+    (tmp_path / "clip.mp4.aria2").write_bytes(_aria2_control(10, completed=True))
     notices: list[str] = []
     results: list[OrganizeResult] = []
     errors: list[Exception] = []
@@ -468,11 +606,72 @@ def test_degraded_occupancy_notice_is_reported_once_and_conservative_checks_rema
         time.sleep(FAST_SETTLE * 4)
 
     assert waiting.read_bytes() == b"12345"
+    assert preallocated.read_bytes() == b"0123456789"
     assert not (tmp_path / "视频").exists()
     assert notices == [degraded_notice("未找到 lsof 命令")]
     warnings = [record for record in caplog.records if record.name == "pouchy.occupancy"]
     assert len(warnings) == 1
     assert "降级" in warnings[0].getMessage()
+    assert errors == []
+
+
+def test_waiting_occupied_file_is_reprobed_once_per_settle_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    detector = _OccupancyStub(OccupancyState.BUSY, only={"slow.pdf"})
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    _write(tmp_path / "slow.pdf", "slow")
+
+    class _Clock:
+        def __init__(self) -> None:
+            self.now = 0.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = _Clock()
+
+    class _StopAtTime:
+        def __init__(self, end: float) -> None:
+            self._end = end
+
+        def is_set(self) -> bool:
+            return clock.now >= self._end
+
+        def wait(self, timeout: float | None = None) -> bool:
+            if clock.now >= self._end:
+                return True
+            clock.now = min(self._end, clock.now + (timeout or 0.0))
+            return False
+
+    watcher = Watcher(
+        tmp_path,
+        poll_interval=0.5,
+        settle_seconds=1.0,
+        clock=clock,
+        on_error=lambda error: None,
+    )
+    watcher.run(_StopAtTime(3.0))  # type: ignore[arg-type]
+
+    # t=0 观察到文件；t=1.0、2.0 各重探一次（每个静默期一次），不再每次轮询都探测。
+    assert detector.calls == ["slow.pdf", "slow.pdf"]
+
+
+def test_watcher_probes_occupancy_once_before_lock_and_once_after_lock(
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _OccupancyStub(OccupancyState.FREE)
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    _write(tmp_path / "report.pdf", "report")
+    watcher, _results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+    time.sleep(FAST_SETTLE * 3)
+    # 排程时一次 + 取得目标锁后的复核一次；整理层内的再次判定复用复核结果。
+    assert detector.calls.count("report.pdf") == 2
     assert errors == []
 
 

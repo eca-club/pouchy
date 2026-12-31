@@ -22,6 +22,8 @@ from pouchy.occupancy import (
     default_occupancy_detector,
     degraded_notice,
     detector_for_platform,
+    limited_notice,
+    occupancy_round,
 )
 
 # ---------- Windows ----------
@@ -133,7 +135,10 @@ def test_procfs_skips_unreadable_process_and_still_inspects_others(
     monkeypatch.setattr("pouchy.occupancy.os.scandir", guarded_scandir)
     detector = ProcfsOccupancyDetector(proc)
 
-    assert detector.check(target) == FREE
+    limited = detector.check(target)
+    assert limited.state is OccupancyState.FREE
+    assert limited.limited is True
+    assert "1 个进程" in limited.detail
     os.link(target, readable / "7")
     assert detector.check(target) == BUSY
 
@@ -157,6 +162,101 @@ def test_procfs_reports_free_for_vanished_target(tmp_path: Path) -> None:
     assert ProcfsOccupancyDetector(proc).check(tmp_path / "gone.pdf") == FREE
 
 
+def test_procfs_marks_limited_when_hidepid_mount_hides_processes(tmp_path: Path) -> None:
+    proc = _fake_proc(tmp_path)
+    (proc / "123" / "fd").mkdir(parents=True)
+    (proc / "mounts").write_text("proc /proc proc rw,nosuid,hidepid=2 0 0\n", encoding="utf-8")
+    target = tmp_path / "target.pdf"
+    target.write_text("target", encoding="utf-8")
+
+    result = ProcfsOccupancyDetector(proc).check(target)
+
+    assert result.state is OccupancyState.FREE
+    assert result.limited is True
+    assert "hidepid=2" in result.detail
+
+
+def test_procfs_does_not_mark_hidepid_zero_or_missing_mount_as_limited(tmp_path: Path) -> None:
+    proc = _fake_proc(tmp_path)
+    (proc / "123" / "fd").mkdir(parents=True)
+    (proc / "mounts").write_text("proc /proc proc rw,hidepid=0 0 0\n", encoding="utf-8")
+    target = tmp_path / "target.pdf"
+    target.write_text("target", encoding="utf-8")
+    detector = ProcfsOccupancyDetector(proc)
+
+    assert detector.check(target) == FREE
+    (proc / "mounts").unlink()
+    assert detector.check(target) == FREE
+
+
+def test_procfs_degrades_when_mounts_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _fake_proc(tmp_path)
+    (proc / "123" / "fd").mkdir(parents=True)
+    target = tmp_path / "target.pdf"
+    target.write_text("target", encoding="utf-8")
+    detector = ProcfsOccupancyDetector(proc)
+    real_open = open
+
+    def failing_open(file: object, mode: str = "r", *args: object, **kwargs: object) -> object:
+        if Path(file) == proc / "mounts":
+            raise PermissionError("拒绝读取挂载信息")
+        return real_open(file, mode, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr("builtins.open", failing_open)
+    assert detector.check(target) == FREE
+
+
+def test_occupancy_round_scans_proc_once_for_multiple_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = _fake_proc(tmp_path)
+    (proc / "123" / "fd").mkdir(parents=True)
+    files = []
+    for name in ("a.pdf", "b.pdf"):
+        path = tmp_path / name
+        path.write_text(name, encoding="utf-8")
+        files.append(path)
+    detector = ProcfsOccupancyDetector(proc)
+    original_scan = detector._scan
+    scans: list[bool] = []
+
+    def counting_scan() -> object:
+        scans.append(True)
+        return original_scan()
+
+    monkeypatch.setattr(detector, "_scan", counting_scan)
+    with occupancy_round():
+        assert detector.check(files[0]) == FREE
+        assert detector.check(files[1]) == FREE
+    assert len(scans) == 1
+    with occupancy_round():
+        assert detector.check(files[0]) == FREE
+    assert len(scans) == 2
+
+
+def test_occupancy_round_reuses_result_for_same_unchanged_file(tmp_path: Path) -> None:
+    class _CountingDetector:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def check(self, path: Path) -> OccupancyResult:
+            self.calls += 1
+            return FREE
+
+    detector = _CountingDetector()
+    path = tmp_path / "a.pdf"
+    path.write_text("a", encoding="utf-8")
+    with occupancy_round() as outer:
+        with occupancy_round() as inner:
+            assert inner is outer
+        first = outer.occupancy(detector, path, lambda: detector.check(path))
+        second = outer.occupancy(detector, path, lambda: detector.check(path))
+    assert first == second == FREE
+    assert detector.calls == 1
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="仅 Linux 使用真实 /proc 检测")
 def test_procfs_real_open_handle_is_busy_until_closed(tmp_path: Path) -> None:
     target = tmp_path / "locked.pdf"
@@ -171,9 +271,11 @@ def test_procfs_real_open_handle_is_busy_until_closed(tmp_path: Path) -> None:
 # ---------- macOS lsof ----------
 
 
-def _completed(returncode: int, stdout: str = "") -> subprocess.CompletedProcess[str]:
+def _completed(
+    returncode: int, stdout: str = "", stderr: str = ""
+) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(
-        args=["lsof"], returncode=returncode, stdout=stdout, stderr=""
+        args=["lsof"], returncode=returncode, stdout=stdout, stderr=stderr
     )
 
 
@@ -187,7 +289,7 @@ def test_lsof_reports_busy_when_processes_are_listed() -> None:
     detector = LsofOccupancyDetector("/usr/sbin/lsof", runner=runner, timeout=2.0)
     target = Path("/Users/me/Downloads/a b.pdf")
     assert detector.check(target) == BUSY
-    assert calls[0][0] == ["/usr/sbin/lsof", "-t", os.path.abspath(str(target))]
+    assert calls[0][0] == ["/usr/sbin/lsof", "-t", "--", os.path.abspath(str(target))]
     assert calls[0][1]["timeout"] == 2.0
 
 
@@ -207,6 +309,17 @@ def test_lsof_degrades_on_abnormal_result(returncode: int, stdout: str) -> None:
     result = detector.check(Path("/Users/me/Downloads/a.pdf"))
     assert result.state is OccupancyState.UNKNOWN
     assert str(returncode) in result.detail
+
+
+@pytest.mark.parametrize(("returncode", "stdout"), [(0, "123\n"), (0, ""), (1, "")])
+def test_lsof_degrades_when_stderr_is_not_empty(returncode: int, stdout: str) -> None:
+    detector = LsofOccupancyDetector(
+        "/usr/sbin/lsof",
+        runner=lambda args, **kwargs: _completed(returncode, stdout, "lsof: WARNING: 权限受限"),
+    )
+    result = detector.check(Path("/Users/me/Downloads/a.pdf"))
+    assert result.state is OccupancyState.UNKNOWN
+    assert "权限受限" in result.detail
 
 
 def test_lsof_degrades_when_command_cannot_run() -> None:
@@ -274,6 +387,11 @@ def test_degraded_notice_mentions_detail_and_conservative_behaviour() -> None:
     assert "未找到 lsof 命令" in notice
     assert "降级" in notice
     assert "aria2" in notice
+    assert "保守等待" in notice
+    limited = limited_notice("hidepid=2")
+    assert "hidepid=2" in limited
+    assert "无法确认" in limited
+    assert "保守等待" in limited
 
 
 def test_find_lsof_prefers_path_and_falls_back_to_macos_location(

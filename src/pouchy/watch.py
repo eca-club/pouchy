@@ -26,6 +26,7 @@ from pouchy.config import CONFLICT_POLICIES, DEFAULT_CONFLICT_POLICY
 from pouchy.organizer import (
     REASON_MOVE_FAILED_PREFIX,
     RETRY_REASONS,
+    FileAssessment,
     OrganizeResult,
     assess_file,
     organize_directory,
@@ -349,11 +350,18 @@ class Watcher:
         snapshot = self._snapshot()
         self._tracker.observe(now, snapshot)
         excluded = frozenset(self._inflight)
-        for name, fingerprint in self._tracker.candidates(now, excluded=excluded):
-            if not self._organizable(self.root / name):
-                continue
-            self._inflight[name] = fingerprint
-            executor.submit(self._organize_one, name, fingerprint, self._target_directory(name))
+        with occupancy_support.occupancy_round(fresh=True):
+            for name, fingerprint in self._tracker.candidates(now, excluded=excluded):
+                assessment = self._assess_candidate(self.root / name)
+                if assessment is None:
+                    continue
+                self._queue_notices(assessment.notices)
+                if assessment.reason is not None:
+                    # 等待中的文件（占用、aria2 未完成等）每个静默期重探一次，避免每轮都探测。
+                    self._tracker.mark_retry(name, now)
+                    continue
+                self._inflight[name] = fingerprint
+                executor.submit(self._organize_one, name, fingerprint, self._target_directory(name))
         self._dispatch_notices()
 
     def _snapshot(self) -> dict[str, Fingerprint]:
@@ -380,14 +388,12 @@ class Watcher:
             return {}
         return snapshot
 
-    def _organizable(self, path: Path) -> bool:
+    def _assess_candidate(self, path: Path) -> FileAssessment | None:
         """复用整理层的「是否可整理」判断；属性读不到时留到下次扫描。"""
         try:
-            assessment = assess_file(self.root, path)
+            return assess_file(self.root, path)
         except OSError:
-            return False
-        self._queue_notices(assessment.notices)
-        return assessment.reason is None
+            return None
 
     def _queue_notices(self, notices: Sequence[str]) -> None:
         if not notices:
@@ -447,16 +453,17 @@ class Watcher:
         outcome: OrganizeResult | Exception | None
         try:
             with self._target_lock(target_directory):
-                # 取得目标文件夹的移动锁后再复核，避免等锁期间文件被追加写入却仍被搬走。
-                if not self._unchanged(name, fingerprint):
-                    outcome = None
-                else:
-                    outcome = self._organizer(
-                        self.root,
-                        conflict_policy=self._conflict_policy,
-                        rules=self._rules,
-                        only=[name],
-                    )
+                with occupancy_support.occupancy_round(fresh=True):
+                    # 取得目标文件夹的移动锁后再复核，避免等锁期间文件被追加写入却仍被搬走。
+                    if not self._unchanged(name, fingerprint):
+                        outcome = None
+                    else:
+                        outcome = self._organizer(
+                            self.root,
+                            conflict_policy=self._conflict_policy,
+                            rules=self._rules,
+                            only=[name],
+                        )
         except Exception as exc:  # noqa: BLE001 - 后台任务的异常交给主线程汇报
             outcome = exc
         self._results.put((name, fingerprint, outcome))
