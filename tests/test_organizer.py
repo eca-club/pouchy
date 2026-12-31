@@ -932,6 +932,150 @@ def test_cleanup_failure_does_not_abort_other_files(
     assert "清理被拒绝" in reason
 
 
+def test_copy_and_cleanup_failure_reports_both_and_continues_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = _write(tmp_path / "broken.pdf", "broken")
+    _write(tmp_path / "good.pdf", "good")
+    destination = tmp_path / "文档" / "broken.pdf"
+    _patch_cross_device_rename(monkeypatch, broken)
+    real_unlink = Path.unlink
+
+    def failing_copy(src_file: object, dst_file: object, *args: object, **kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == destination:
+            raise PermissionError("清理被拒绝")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.shutil.copyfileobj", failing_copy)
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 1
+    assert result.skipped_count == 1
+    assert (tmp_path / "文档" / "good.pdf").read_text(encoding="utf-8") == "good"
+    assert broken.read_text(encoding="utf-8") == "broken"
+    assert destination.exists()
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "No space left on device" in reason
+    assert "目标处残留文件清理失败" in reason
+    assert "清理被拒绝" in reason
+
+
+def test_cleanup_reports_no_cleanup_failure_when_target_already_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "broken.pdf", "same")
+    destination = tmp_path / "文档" / "broken.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    real_unlink = Path.unlink
+
+    def racing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            destination.unlink()
+            raise PermissionError("无法删除源文件")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "same"
+    assert not destination.exists()
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "无法删除源文件" in reason
+    assert "清理失败" not in reason
+    assert "未清理以避免误删" not in reason
+
+
+def test_failed_move_keeps_concurrent_directory_with_same_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "broken.pdf", "same content")
+    destination = tmp_path / "文档" / "broken.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    real_unlink = Path.unlink
+
+    def racing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            destination.unlink()
+            destination.mkdir()
+            (destination / "inner.txt").write_text("same content", encoding="utf-8")
+            raise PermissionError("无法删除源文件")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "same content"
+    assert destination.is_dir()
+    assert (destination / "inner.txt").read_text(encoding="utf-8") == "same content"
+    reason = result.skipped[0].reason
+    assert "未清理以避免误删" in reason
+    assert "清理失败" not in reason
+    assert "无法删除源文件" in reason
+
+
+def test_failed_move_keeps_concurrent_symlink_with_same_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "broken.pdf", "same content")
+    linked_target = _write(tmp_path / "linked" / "linked.pdf", "same content")
+    destination = tmp_path / "文档" / "broken.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    real_unlink = Path.unlink
+    real_lstat = os.lstat
+    replacement_stats: dict[Path, object] = {}
+
+    def racing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            # 用标记文件加伪造的 lstat 模拟另一进程把目标替换成指向同内容文件的链接。
+            destination.unlink()
+            destination.write_text("same content", encoding="utf-8")
+            info = real_lstat(destination)
+            replacement_stats[destination] = types.SimpleNamespace(
+                st_mode=stat.S_IFLNK | 0o777,
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_size=len(b"same content"),
+                st_mtime_ns=info.st_mtime_ns,
+            )
+            raise PermissionError("无法删除源文件")
+        real_unlink(self, *args, **kwargs)
+
+    def fake_lstat(path: object, *args: object, **kwargs: object) -> object:
+        if isinstance(path, (str, os.PathLike)):
+            fake_path = Path(path)
+            if fake_path in replacement_stats:
+                return replacement_stats[fake_path]
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
+    monkeypatch.setattr("pouchy.organizer.os.lstat", fake_lstat)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "same content"
+    assert destination.read_text(encoding="utf-8") == "same content"
+    assert linked_target.read_text(encoding="utf-8") == "same content"
+    reason = result.skipped[0].reason
+    assert "未清理以避免误删" in reason
+    assert "清理失败" not in reason
+    assert "无法删除源文件" in reason
+
+
 def test_target_directory_creation_failure_aborts_before_moving_any_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
