@@ -63,6 +63,26 @@ def test_linux_supports_custom_xdg_download_dir_and_config_home(tmp_path: Path) 
     assert result == custom
 
 
+@pytest.mark.parametrize("value", ["Downloads", "./Downloads", "../Downloads", "sub/Downloads"])
+def test_linux_relative_xdg_download_dir_falls_back_to_downloads(
+    tmp_path: Path, value: str
+) -> None:
+    config = tmp_path / "xdg-config"
+    config.mkdir()
+    (config / "user-dirs.dirs").write_text(
+        f'XDG_DOWNLOAD_DIR="{value}"\n',
+        encoding="utf-8",
+    )
+
+    result = default_download_dir(
+        system="linux",
+        home=tmp_path / "home",
+        env={"XDG_CONFIG_HOME": str(config)},
+    )
+
+    assert result == tmp_path / "home" / "Downloads"
+
+
 def test_linux_ignores_user_dirs_without_download_entry(tmp_path: Path) -> None:
     config = tmp_path / "xdg-config"
     config.mkdir()
@@ -128,6 +148,31 @@ def test_windows_accepts_absolute_registry_path(tmp_path: Path) -> None:
     )
 
     assert str(result) == r"D:\下载"
+
+
+@pytest.mark.parametrize("raw", ["Downloads", r".\Downloads", r"Downloads\Sub"])
+def test_windows_relative_registry_path_falls_back_to_home_downloads(
+    tmp_path: Path, raw: str
+) -> None:
+    result = default_download_dir(
+        system="win32",
+        home=tmp_path,
+        env={},
+        read_windows_registry=lambda: raw,
+    )
+
+    assert result == tmp_path / "Downloads"
+
+
+def test_windows_relative_path_after_env_expansion_falls_back(tmp_path: Path) -> None:
+    result = default_download_dir(
+        system="win32",
+        home=tmp_path,
+        env={"USERPROFILE": r"relative\user"},
+        read_windows_registry=lambda: r"%USERPROFILE%\Downloads",
+    )
+
+    assert result == tmp_path / "Downloads"
 
 
 def test_windows_falls_back_to_home_downloads_when_registry_missing(tmp_path: Path) -> None:

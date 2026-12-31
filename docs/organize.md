@@ -20,11 +20,11 @@ pouchy --version              查看版本
 
 | 系统 | 识别方式 | 依据 |
 |---|---|---|
-| Windows | 读取当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders` 下下载文件夹 GUID `{374DE290-123F-4565-9164-39C4925E467B}` 的值，并展开其中的 `%VAR%` 环境变量；读不到或无法展开时回退到 `~/Downloads` | [Known Folder ID: FOLDERID_Downloads](https://learn.microsoft.com/windows/win32/shell/knownfolderid) |
-| Linux | 读取 `$XDG_CONFIG_HOME/user-dirs.dirs`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/user-dirs.dirs`）里的 `XDG_DOWNLOAD_DIR`，展开 `$HOME`；文件或配置项不存在、文件无法读取或不是有效 UTF-8、配置值指向家目录本身（如 `$HOME/`，XDG 用它表示不启用下载目录）时回退到 `~/Downloads` | [xdg-user-dirs](https://www.freedesktop.org/wiki/Software/xdg-user-dirs/) |
+| Windows | 读取当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders` 下下载文件夹 GUID `{374DE290-123F-4565-9164-39C4925E467B}` 的值，并展开其中的 `%VAR%` 环境变量；展开后只接受绝对路径（按 Windows 路径语义判断）。读不到、无法展开（仍含未识别变量）或展开后仍是相对路径时回退到 `~/Downloads` | [Known Folder ID: FOLDERID_Downloads](https://learn.microsoft.com/windows/win32/shell/knownfolderid) |
+| Linux | 读取 `$XDG_CONFIG_HOME/user-dirs.dirs`（未设置 `XDG_CONFIG_HOME` 时为 `~/.config/user-dirs.dirs`）里的 `XDG_DOWNLOAD_DIR`，展开 `$HOME`；展开后只接受绝对路径。文件或配置项不存在、文件无法读取或不是有效 UTF-8、展开后仍是相对路径、配置值指向家目录本身（如 `$HOME/`，XDG 用它表示不启用下载目录）时回退到 `~/Downloads` | [xdg-user-dirs](https://www.freedesktop.org/wiki/Software/xdg-user-dirs/) |
 | macOS | 使用 `~/Downloads` | 系统约定的用户下载目录 |
 
-传入目录参数时不读取默认目录，直接整理该目录。
+传入目录参数时不读取默认目录，直接整理该目录；目录参数可以是相对路径或绝对路径，相对路径按当前进程工作目录解析，不受上述默认目录配置的绝对路径限制。
 
 ## 分类规则
 
