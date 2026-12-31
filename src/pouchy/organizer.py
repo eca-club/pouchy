@@ -95,7 +95,11 @@ def organize_directory(
         raise ValueError(f"冲突策略必须是 {allowed} 之一，当前为 {conflict_policy!r}")
 
     root = Path(root)
-    if not root.is_dir():
+    try:
+        root_is_dir = root.is_dir()
+    except OSError as exc:
+        raise RootDirectoryError(f"无法读取整理目录：{root}（{exc}）") from exc
+    if not root_is_dir:
         raise NotADirectoryError(str(root))
 
     active_rules = default_rules() if rules is None else tuple(rules)
@@ -106,20 +110,23 @@ def organize_directory(
         entries = sorted(root.iterdir(), key=lambda item: item.name)
     except OSError as exc:
         raise RootDirectoryError(f"无法读取整理目录：{root}（{exc}）") from exc
-    for entry in entries:
-        if not entry.is_file():
-            continue
+    try:
+        for entry in entries:
+            if not entry.is_file():
+                continue
 
-        reason = _incomplete_reason(root, entry)
-        if reason is not None:
-            skipped.append(SkipRecord(path=entry, reason=reason))
-            continue
+            reason = _incomplete_reason(root, entry)
+            if reason is not None:
+                skipped.append(SkipRecord(path=entry, reason=reason))
+                continue
 
-        rule = find_rule(entry.name, active_rules)
-        if rule is None:
-            skipped.append(SkipRecord(path=entry, reason=REASON_UNKNOWN))
-            continue
-        candidates.append((entry, rule.target_directory(root)))
+            rule = find_rule(entry.name, active_rules)
+            if rule is None:
+                skipped.append(SkipRecord(path=entry, reason=REASON_UNKNOWN))
+                continue
+            candidates.append((entry, rule.target_directory(root)))
+    except OSError as exc:
+        raise RootDirectoryError(f"无法读取整理目录：{root}（{exc}）") from exc
 
     prepared: set[Path] = set()
     for _entry, target_dir in candidates:
@@ -151,10 +158,7 @@ def organize_directory(
         try:
             _move_file(entry, destination, overwrite=overwritten)
         except OSError as exc:
-            reason = f"{REASON_MOVE_FAILED_PREFIX}{exc}"
-            if not overwritten and entry.exists() and destination.exists():
-                reason = _cleanup_failed_destination(entry, destination, reason)
-            skipped.append(SkipRecord(path=entry, reason=reason))
+            skipped.append(SkipRecord(path=entry, reason=f"{REASON_MOVE_FAILED_PREFIX}{exc}"))
             continue
 
         moved.append(MoveRecord(source=entry, destination=destination, overwritten=overwritten))
@@ -195,16 +199,117 @@ def _same_path(left: Path, right: Path) -> bool:
 
 
 def _move_file(source: Path, destination: Path, *, overwrite: bool) -> None:
-    if not overwrite:
-        shutil.move(str(source), str(destination))
+    if overwrite:
+        try:
+            # 同一文件系统：保持原有原子替换路径，失败时不会先删掉已有目标文件。
+            _replace_file(source, destination)
+        except OSError as exc:
+            if not _is_cross_device_error(exc):
+                raise
+            _overwrite_across_devices(source, destination)
         return
+    _move_without_overwrite(source, destination)
+
+
+def _move_without_overwrite(source: Path, destination: Path) -> None:
+    """不覆盖已有目标地移动文件；失败时只清理本次移动明确创建的副本。"""
     try:
-        # 同一文件系统：保持原有原子替换路径，失败时不会先删掉已有目标文件。
-        _replace_file(source, destination)
+        os.rename(source, destination)
+        return
     except OSError as exc:
         if not _is_cross_device_error(exc):
             raise
-        _overwrite_across_devices(source, destination)
+    if source.is_symlink():
+        _move_symlink_across_devices(source, destination)
+        return
+    try:
+        descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o666,
+        )
+    except FileExistsError as exc:
+        raise OSError(exc.errno, f"目标位置已存在同名项，未覆盖：{destination}") from exc
+    try:
+        try:
+            _copy_into_open_file(source, destination, descriptor)
+        except OSError as exc:
+            fingerprint = _file_fingerprint(descriptor)
+            os.close(descriptor)
+            descriptor = -1
+            note = _remove_owned_destination(destination, fingerprint)
+            if note:
+                raise OSError(f"{exc}{note}") from exc
+            raise
+        fingerprint = _file_fingerprint(descriptor)
+    finally:
+        if descriptor != -1:
+            os.close(descriptor)
+    try:
+        _unlink_file(source)
+    except OSError as exc:
+        note = _remove_owned_destination(destination, fingerprint)
+        if note:
+            raise OSError(f"{exc}{note}") from exc
+        raise
+
+
+def _move_symlink_across_devices(source: Path, destination: Path) -> None:
+    """跨盘移动符号链接：保留链接本身，不复制链接指向的内容。"""
+    link_target = os.readlink(source)
+    try:
+        os.symlink(link_target, destination)
+    except FileExistsError as exc:
+        raise OSError(exc.errno, f"目标位置已存在同名项，未覆盖：{destination}") from exc
+    fingerprint = _path_fingerprint(os.lstat(destination))
+    try:
+        _unlink_file(source)
+    except OSError as exc:
+        note = _remove_owned_destination(destination, fingerprint, expect_symlink=True)
+        if note:
+            raise OSError(f"{exc}{note}") from exc
+        raise
+
+
+def _copy_into_open_file(source: Path, destination: Path, descriptor: int) -> None:
+    """把源文件内容写入本次独占创建的目标文件，再复制元数据。"""
+    with os.fdopen(descriptor, "wb", closefd=False) as target_file:
+        with source.open("rb") as source_file:
+            shutil.copyfileobj(source_file, target_file, 1024 * 1024)
+        target_file.flush()
+        os.fsync(target_file.fileno())
+    shutil.copystat(source, destination)
+
+
+def _file_fingerprint(descriptor: int) -> tuple[int, int, int, int]:
+    # 不包含 st_ctime_ns：Windows 上关闭最后一个句柄会更新该时间，无法用于跨关闭比较。
+    return _path_fingerprint(os.fstat(descriptor))
+
+
+def _path_fingerprint(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _remove_owned_destination(
+    destination: Path, fingerprint: tuple[int, int, int, int], *, expect_symlink: bool = False
+) -> str:
+    """只删除仍与本次创建的副本一致的目标；被替换或改写时保留并返回说明。"""
+    try:
+        current = os.lstat(destination)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"；目标处残留文件清理失败：{exc}"
+    expected_kind = stat.S_ISLNK if expect_symlink else stat.S_ISREG
+    if not expected_kind(current.st_mode):
+        return "；目标处已存在非本次移动创建的同名项，未清理以避免误删"
+    if _path_fingerprint(current) != fingerprint:
+        return "；目标处已存在非本次移动创建的或已被其他进程改写的同名项，未清理以避免误删"
+    try:
+        _unlink_file(destination)
+    except OSError as exc:
+        return f"；目标处残留文件清理失败：{exc}"
+    return ""
 
 
 def _is_cross_device_error(exc: OSError) -> bool:
@@ -334,37 +439,6 @@ def _remove_temp_after_failure(temp_path: Path) -> str:
     except OSError as exc:
         return f"；临时文件清理失败：{exc}（{temp_path}）"
     return ""
-
-
-def _cleanup_failed_destination(source: Path, destination: Path, reason: str) -> str:
-    """移动失败但源文件仍在时，只清掉内容与源文件一致的目标副本，避免无提示重复或误删。"""
-    if destination.is_symlink() or not destination.is_file():
-        if destination.is_symlink():
-            return f"{reason}；目标处已存在非本次移动创建的同名项，未清理以避免误删"
-        return reason
-    if not _same_file_content(source, destination):
-        return f"{reason}；目标处已存在与源文件内容不同的同名项，未清理以避免误删并发写入的文件"
-    try:
-        destination.unlink()
-    except OSError as exc:
-        return f"{reason}；目标处残留文件清理失败：{exc}"
-    return reason
-
-
-def _same_file_content(left: Path, right: Path) -> bool:
-    try:
-        if left.stat().st_size != right.stat().st_size:
-            return False
-        with left.open("rb") as left_file, right.open("rb") as right_file:
-            while True:
-                left_chunk = left_file.read(1024 * 1024)
-                right_chunk = right_file.read(1024 * 1024)
-                if left_chunk != right_chunk:
-                    return False
-                if not left_chunk:
-                    return True
-    except OSError:
-        return False
 
 
 def _incomplete_reason(root: Path, entry: Path) -> str | None:
