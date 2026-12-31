@@ -859,3 +859,29 @@ def test_double_dash_allows_directory_literally_named_watch(
 
     assert (downloads / "文档" / "report.pdf").is_file()
     assert "移动 1 个文件" in capsys.readouterr().out
+
+
+def test_watch_unreadable_directory_reports_error_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    real_scandir = os.scandir
+
+    def failing_scandir(path: object) -> object:
+        if Path(path) == downloads:
+            raise PermissionError("拒绝访问")
+        return real_scandir(path)
+
+    monkeypatch.setattr("pouchy.watch.os.scandir", failing_scandir)
+
+    assert main(["watch", str(downloads)]) == 2
+
+    captured = capsys.readouterr()
+    assert "错误：" in captured.err
+    assert "无法读取监控目录" in captured.err
+    assert str(downloads) in captured.err
+    assert "拒绝访问" in captured.err
+    assert captured.out == ""
+    assert (downloads / "report.pdf").is_file()
+    assert not (downloads / "文档").exists()

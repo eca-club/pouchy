@@ -699,6 +699,32 @@ def test_watch_directory_rejects_missing_or_non_directory_root(tmp_path: Path) -
         watch_directory(file_path, lock_path=tmp_path / "watch.lock")
 
 
+def test_watch_directory_reports_unreadable_root_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(tmp_path / "report.pdf", "report")
+    real_scandir = os.scandir
+
+    def failing_scandir(path: object) -> object:
+        if Path(path) == tmp_path:
+            raise PermissionError("拒绝访问")
+        return real_scandir(path)
+
+    monkeypatch.setattr("pouchy.watch.os.scandir", failing_scandir)
+    lock_path = tmp_path / "watch.lock"
+
+    with pytest.raises(WatchError) as exc_info:
+        watch_directory(tmp_path, lock_path=lock_path)
+
+    message = str(exc_info.value)
+    assert "无法读取监控目录" in message
+    assert str(tmp_path) in message
+    assert "拒绝访问" in message
+    assert (tmp_path / "report.pdf").is_file()
+    assert not (tmp_path / "文档").exists()
+    assert not lock_path.exists()
+
+
 def test_target_lock_key_resolves_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     real = tmp_path / "real-target"
     real.mkdir()

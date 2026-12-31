@@ -509,6 +509,11 @@ def watch_directory(
         raise WatchError(f"无法读取监控目录：{root}（{exc}）") from exc
     if not is_dir:
         raise WatchError(f"监控目录不存在或不是目录：{root}")
+    try:
+        with os.scandir(root) as entries:
+            next(entries, None)
+    except OSError as exc:
+        raise WatchError(f"无法读取监控目录：{root}（{exc}）") from exc
 
     lock = InstanceLock(
         lock_path if lock_path is not None else default_watch_lock_path(),
