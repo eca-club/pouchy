@@ -20,6 +20,7 @@ from pouchy.organizer import (
     REASON_MOVE_FAILED_PREFIX,
     REASON_OVERWRITE_BLOCKED,
     REASON_UNKNOWN,
+    RootDirectoryError,
     TargetDirectoryError,
     organize_directory,
 )
@@ -229,6 +230,34 @@ def test_non_directory_root_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(NotADirectoryError):
         organize_directory(file_path)
+
+
+def test_unreadable_root_raises_and_moves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    source = _write(downloads / "report.pdf", "report")
+    _write(downloads / "photo.jpg", "photo")
+    real_iterdir = Path.iterdir
+
+    def failing_iterdir(self: Path) -> object:
+        if self == downloads:
+            raise PermissionError("拒绝访问")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+
+    with pytest.raises(RootDirectoryError) as exc_info:
+        organize_directory(downloads)
+
+    message = str(exc_info.value)
+    assert "无法读取整理目录" in message
+    assert str(downloads) in message
+    assert "拒绝访问" in message
+    assert sorted(os.listdir(downloads)) == ["photo.jpg", "report.pdf"]
+    assert source.read_text(encoding="utf-8") == "report"
+    assert not (downloads / "文档").exists()
+    assert not (downloads / "图片").exists()
 
 
 def test_default_conflict_policy_is_rename(tmp_path: Path) -> None:

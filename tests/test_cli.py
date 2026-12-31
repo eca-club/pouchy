@@ -107,6 +107,35 @@ def test_path_pointing_to_file_returns_error(
     assert file_path.is_file()
 
 
+def test_cli_unreadable_root_reports_error_and_moves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    source = _write(downloads / "report.pdf", "report")
+    _write(downloads / "photo.jpg", "photo")
+    real_iterdir = Path.iterdir
+
+    def failing_iterdir(self: Path) -> object:
+        if self == downloads:
+            raise PermissionError("拒绝访问")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+
+    assert main([str(downloads)]) == 2
+
+    captured = capsys.readouterr()
+    assert "错误：" in captured.err
+    assert "无法读取整理目录" in captured.err
+    assert str(downloads) in captured.err
+    assert "拒绝访问" in captured.err
+    assert captured.out == ""
+    assert sorted(os.listdir(downloads)) == ["photo.jpg", "report.pdf"]
+    assert source.read_text(encoding="utf-8") == "report"
+    assert not (downloads / "文档").exists()
+    assert not (downloads / "图片").exists()
+
+
 def test_cli_default_policy_renames_when_config_is_missing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

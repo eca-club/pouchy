@@ -33,6 +33,10 @@ class TargetDirectoryError(Exception):
     """目标目录无法创建、不可写或不能作为归档目标。"""
 
 
+class RootDirectoryError(Exception):
+    """待整理的目录无法读取。"""
+
+
 @dataclass(frozen=True)
 class MoveRecord:
     """一个被移动的文件及其新位置。"""
@@ -83,7 +87,8 @@ def organize_directory(
     原文件。非法策略在移动任何文件前抛出 ``ValueError``。
 
     移动前会先创建所有需要的目标目录并确认可写；任何目标目录无法准备时抛出
-    :class:`TargetDirectoryError`，此时不移动任何文件。
+    :class:`TargetDirectoryError`，此时不移动任何文件。待整理的目录无法列举时抛出
+    :class:`RootDirectoryError`，同样不移动任何文件。
     """
     if conflict_policy not in CONFLICT_POLICIES:
         allowed = "、".join(CONFLICT_POLICIES)
@@ -97,7 +102,11 @@ def organize_directory(
     moved: list[MoveRecord] = []
     skipped: list[SkipRecord] = []
     candidates: list[tuple[Path, Path]] = []
-    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+    try:
+        entries = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        raise RootDirectoryError(f"无法读取整理目录：{root}（{exc}）") from exc
+    for entry in entries:
         if not entry.is_file():
             continue
 
