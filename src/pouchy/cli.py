@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from pouchy import __version__
+from pouchy.autostart import AutostartError, create_autostart
 from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
 from pouchy.organizer import (
@@ -21,8 +22,10 @@ from pouchy.watch import WatchError, watch_directory
 DESCRIPTION = "Pouchy 仓鼠管家：把下载目录根目录的文件按规则归档到目标文件夹。"
 COMMANDS_HELP = (
     "子命令：\n"
-    "  watch    常驻监控下载目录，新文件完成后自动归档\n"
-    "           用法：pouchy watch [目录] [--config 文件]"
+    "  watch      常驻监控下载目录，新文件完成后自动归档\n"
+    "             用法：pouchy watch [目录] [--config 文件]\n"
+    "  autostart  管理登录后的开机自启（默认关闭）\n"
+    "             用法：pouchy autostart status|enable|disable"
 )
 CONFIG_HELP = "配置文件路径；省略时读取用户配置目录下的 pouchy/config.toml（不存在则用默认值）"
 _OPTIONS_WITH_VALUE = ("--config",)
@@ -72,6 +75,21 @@ def build_watch_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="文件",
         help=CONFIG_HELP,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser
+
+
+def build_autostart_parser() -> argparse.ArgumentParser:
+    """构造开机自启子命令的参数解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="pouchy autostart",
+        description="管理开机自启：登录系统后自动在后台启动常驻监控（pouchy watch）。默认关闭。",
+    )
+    parser.add_argument(
+        "action",
+        choices=("status", "enable", "disable"),
+        help="status 查看状态；enable 开启；disable 关闭",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
@@ -173,13 +191,43 @@ def _run_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_autostart(args: argparse.Namespace) -> int:
+    try:
+        backend = create_autostart()
+        if args.action == "status":
+            state = backend.status()
+            if state.enabled:
+                print(f"开机自启：已开启（{state.location}）")
+                if state.command is not None:
+                    print(f"启动命令：{state.command}")
+            else:
+                print(f"开机自启：已关闭（{state.location}）")
+            return 0
+        if args.action == "enable":
+            state = backend.enable()
+            print(f"已开启开机自启（{state.location}）")
+            if state.command is not None:
+                print(f"启动命令：{state.command}")
+            print("下次登录系统后将自动在后台运行 pouchy watch。")
+            return 0
+        state = backend.disable()
+        print(f"已关闭开机自启（{state.location}）。")
+        return 0
+    except AutostartError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """命令行主入口：第一个位置参数是子命令名时分派子命令，否则执行一次整理。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
     position = _first_positional_index(arguments)
-    if position is not None and arguments[position] == "watch":
-        args = build_watch_parser().parse_args(arguments[:position] + arguments[position + 1 :])
-        return _run_watch(args)
+    if position is not None and arguments[position] in ("watch", "autostart"):
+        name = arguments[position]
+        rest = arguments[:position] + arguments[position + 1 :]
+        if name == "watch":
+            return _run_watch(build_watch_parser().parse_args(rest))
+        return _run_autostart(build_autostart_parser().parse_args(rest))
 
     args = build_parser().parse_args(arguments)
     try:
