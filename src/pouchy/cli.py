@@ -113,7 +113,7 @@ def build_logs_parser() -> argparse.ArgumentParser:
     """构造 ``pouchy logs`` 的参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="pouchy logs",
-        description="查看最近的整理日志；日志只保存在本机，记录每次移动、跳过与失败。",
+        description="查看最近的整理日志；日志只保存在本机，记录每次移动、跳过、失败与降级提示。",
     )
     parser.add_argument(
         "-n",
@@ -178,6 +178,11 @@ def _record_result(result: OrganizeResult) -> None:
         notify_result(result)
     except Exception:
         pass  # 通知的意外失败不应影响整理与监控
+    for notice in result.notices:
+        try:
+            logs.log_notice(result.root, notice)
+        except Exception:
+            pass  # 降级提示日志写入失败不影响整理结果与退出码
 
 
 def _first_positional_index(arguments: Sequence[str]) -> int | None:
@@ -252,6 +257,10 @@ def _run_watch(args: argparse.Namespace) -> int:
 
     def show_notice(notice: str) -> None:
         print(f"提示：{notice}", file=sys.stderr, flush=True)
+        try:
+            logs.log_notice(root, notice)
+        except Exception:
+            pass  # 降级提示日志写入失败不中断监控
 
     try:
         watch_directory(
