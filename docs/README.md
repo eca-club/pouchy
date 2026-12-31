@@ -11,6 +11,7 @@
 | [watch.md](watch.md) | 常驻监控：用法、完成判定、不阻塞监听、单实例、重启与资源占用 |
 | [autostart.md](autostart.md) | 开机自启：三平台登记位置、命令、开关与状态、失败处理与边界 |
 | [config.md](config.md) | 配置：文件位置、自定义规则格式与示例、冲突策略、目标目录与校验 |
+| [gui.md](gui.md) | 图形化配置编辑器：入口、可编辑内容、校验与原子保存、无图形环境降级与验证记录 |
 | [notify-logs.md](notify-logs.md) | 桌面通知与本地日志：单次与常驻的行为、平台方式与降级、日志位置/字段/滚动、`pouchy logs` 用法 |
 
 仓库整体结构见根目录的 [`STRUCTURE.md`](../STRUCTURE.md)。

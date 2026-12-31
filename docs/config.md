@@ -2,6 +2,8 @@
 
 Pouchy 从 TOML 配置文件读取用户设置（Python 标准库解析，无需额外依赖）；单次整理（`pouchy`）与常驻监控（`pouchy watch`）读取同一份配置。配置文件不存在时全部使用默认值：默认冲突策略为 `rename`，并按内置分类规则整理。配置文件存在但无法读取或内容非法时，Pouchy 输出明确错误、以退出码 `2` 结束，且不移动任何文件。
 
+除手写 TOML 外，也可以用 `pouchy gui` 在图形界面中查看、修改并校验保存这些设置，见 [gui.md](gui.md)。
+
 ## 文件位置
 
 | 系统 | 默认路径 | 依据 |
@@ -10,7 +12,7 @@ Pouchy 从 TOML 配置文件读取用户设置（Python 标准库解析，无需
 | Linux | `$XDG_CONFIG_HOME/pouchy/config.toml`（`XDG_CONFIG_HOME` 未设置、为空或不是绝对路径时为 `~/.config/pouchy/config.toml`） | [XDG Base Directory](https://specifications.freedesktop.org/basedir-spec/latest/) |
 | macOS | `~/Library/Application Support/pouchy/config.toml` | macOS 用户配置目录约定 |
 
-也可以用 `pouchy --config <文件>` 指定其他配置文件；显式指定但文件不存在会被视为配置错误，不会悄悄使用默认值。Pouchy 不会自动创建配置文件，需要用户自行创建（目录不存在时先创建目录）。
+也可以用 `pouchy --config <文件>` 指定其他配置文件；显式指定但文件不存在会被视为配置错误，不会悄悄使用默认值。命令行整理不会自动创建配置文件，需要用户自行创建（目录不存在时先创建目录）；`pouchy gui` 保存时会创建不存在的配置文件（含 `--config` 指定的新路径）。
 
 默认位置的配置文件**不存在**才使用默认值；默认位置的配置文件**存在但无法读取**（例如没有权限、或那里是一个目录）同样会报错并拒绝整理，不会静默退回默认配置。
 
