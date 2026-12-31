@@ -23,6 +23,7 @@ from pouchy.organizer import (
     REASON_UNKNOWN,
     RootDirectoryError,
     TargetDirectoryError,
+    incomplete_reason,
     organize_directory,
 )
 from pouchy.rules import Rule, resolve_rules
@@ -1923,3 +1924,59 @@ def test_cross_device_overwrite_fdopen_failure_cleans_temp_and_reports(
     assert target.read_text(encoding="utf-8") == "old"
     assert source.read_text(encoding="utf-8") == "new"
     assert list(external.glob(".pouchy-overwrite-*")) == []
+
+
+def test_only_filter_organizes_selected_root_files_and_ignores_others(tmp_path: Path) -> None:
+    selected = _write(tmp_path / "report.pdf", "report")
+    selected_image = _write(tmp_path / "photo.jpg", "photo")
+    unselected = _write(tmp_path / "other.png", "other")
+    subfolder = tmp_path / "sub"
+    subfolder.mkdir()
+
+    result = organize_directory(tmp_path, only=["report.pdf", "photo.jpg", "missing.pdf", "sub"])
+
+    assert sorted(record.source.name for record in result.moved) == ["photo.jpg", "report.pdf"]
+    assert result.skipped == ()
+    assert not selected.exists()
+    assert not selected_image.exists()
+    assert (tmp_path / "文档" / "report.pdf").read_text(encoding="utf-8") == "report"
+    assert (tmp_path / "图片" / "photo.jpg").read_text(encoding="utf-8") == "photo"
+    assert unselected.read_text(encoding="utf-8") == "other"
+    assert subfolder.is_dir()
+
+
+def test_only_filter_keeps_incomplete_skip_and_avoids_unused_target_dirs(tmp_path: Path) -> None:
+    part = _write(tmp_path / "movie.mp4.part", "part")
+    image = _write(tmp_path / "photo.png", "photo")
+
+    result = organize_directory(tmp_path, only=["movie.mp4.part"])
+
+    assert result.moved == ()
+    assert [skip.path.name for skip in result.skipped] == ["movie.mp4.part"]
+    assert result.skipped[0].reason == REASON_INCOMPLETE
+    assert part.is_file()
+    assert image.is_file()
+    assert not (tmp_path / "图片").exists()
+
+
+def test_only_filter_empty_collection_does_nothing(tmp_path: Path) -> None:
+    report = _write(tmp_path / "report.pdf", "report")
+
+    result = organize_directory(tmp_path, only=[])
+
+    assert result.moved == ()
+    assert result.skipped == ()
+    assert report.is_file()
+    assert list(tmp_path.iterdir()) == [report]
+
+
+def test_incomplete_reason_is_shared_completion_check(tmp_path: Path) -> None:
+    complete = _write(tmp_path / "report.pdf", "report")
+    partial = _write(tmp_path / "download.crdownload", "partial")
+    movie = _write(tmp_path / "movie.mkv", "movie")
+    _write(tmp_path / "movie.mkv.aria2", "control")
+
+    assert incomplete_reason(tmp_path, complete) is None
+    assert incomplete_reason(tmp_path, partial) == REASON_INCOMPLETE
+    assert incomplete_reason(tmp_path, movie) == REASON_ARIA2
+    assert incomplete_reason(tmp_path, tmp_path / "UPPER.PART") == REASON_INCOMPLETE

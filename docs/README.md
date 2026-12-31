@@ -8,6 +8,7 @@
 |---|---|
 | [requirements.md](requirements.md) | 需求占位：以飞书版本为准，由飞书写入并同步到本仓库 |
 | [organize.md](organize.md) | 单次整理：用法、默认下载目录、分类与跳过规则、托管文件夹、冲突与失败处理 |
+| [watch.md](watch.md) | 常驻监控：用法、完成判定、不阻塞监听、单实例、重启与资源占用 |
 | [config.md](config.md) | 配置：文件位置、自定义规则格式与示例、冲突策略、目标目录与校验 |
 
 仓库整体结构见根目录的 [`STRUCTURE.md`](../STRUCTURE.md)。

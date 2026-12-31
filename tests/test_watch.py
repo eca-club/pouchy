@@ -1,0 +1,790 @@
+"""常驻监控测试：就绪判定、后台监控集成、单实例锁与回调。"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+
+from pouchy.organizer import (
+    REASON_MOVE_FAILED_PREFIX,
+    REASON_UNKNOWN,
+    OrganizeResult,
+    SkipRecord,
+    TargetDirectoryError,
+    organize_directory,
+)
+from pouchy.rules import Rule, resolve_rules
+from pouchy.watch import (
+    AlreadyRunningError,
+    InstanceLock,
+    ReadinessTracker,
+    Watcher,
+    WatchError,
+    default_watch_lock_path,
+    read_lock_owner,
+    watch_directory,
+)
+
+FAST_POLL = 0.01
+FAST_SETTLE = 0.03
+TIMEOUT = 5.0
+FP1 = (1, 10, 5, 100)
+FP2 = (1, 10, 6, 200)
+
+
+def _write(path: Path, content: str = "x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _wait_until(predicate: Callable[[], bool], *, timeout: float = TIMEOUT) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    pytest.fail("等待的条件在超时前没有满足")
+
+
+def _tree(root: Path) -> dict[str, str]:
+    """返回目录树中的文件内容；遍历期间被移走的文件跳过（下次轮询再比较）。"""
+    tree: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            tree[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, PermissionError):
+            continue
+    return tree
+
+
+def _make_watcher(
+    root: Path, **options: object
+) -> tuple[Watcher, list[OrganizeResult], list[Exception]]:
+    results: list[OrganizeResult] = []
+    errors: list[Exception] = []
+    settings: dict[str, object] = {
+        "poll_interval": FAST_POLL,
+        "settle_seconds": FAST_SETTLE,
+        "on_result": results.append,
+        "on_error": errors.append,
+    }
+    settings.update(options)
+    return Watcher(root, **settings), results, errors
+
+
+class _RunningWatch:
+    def __init__(self, watcher: Watcher) -> None:
+        self.stop = threading.Event()
+        self._thread = threading.Thread(target=watcher.run, args=(self.stop,), daemon=True)
+
+    def start(self) -> _RunningWatch:
+        self._thread.start()
+        return self
+
+    def join(self, timeout: float = TIMEOUT) -> None:
+        self._thread.join(timeout)
+        assert not self._thread.is_alive(), "常驻监控线程没有在超时前退出"
+
+
+@pytest.fixture
+def watch_runner() -> Iterator[Callable[[Watcher], _RunningWatch]]:
+    runs: list[_RunningWatch] = []
+
+    def run(watcher: Watcher) -> _RunningWatch:
+        running = _RunningWatch(watcher).start()
+        runs.append(running)
+        return running
+
+    yield run
+    for running in runs:
+        running.stop.set()
+    for running in runs:
+        running._thread.join(TIMEOUT)
+
+
+# ---------- 就绪判定状态机 ----------
+
+
+def test_tracker_waits_for_settle_period_before_candidate() -> None:
+    tracker = ReadinessTracker(settle_seconds=1.0)
+    tracker.observe(0.0, {"report.pdf": FP1})
+    assert tracker.candidates(0.5) == []
+    assert tracker.candidates(0.999) == []
+    assert tracker.candidates(1.0) == [("report.pdf", FP1)]
+    assert tracker.fingerprint("report.pdf") == FP1
+    assert tracker.fingerprint("missing.pdf") is None
+
+
+def test_tracker_restarts_timer_when_file_changes() -> None:
+    tracker = ReadinessTracker(settle_seconds=1.0)
+    tracker.observe(0.0, {"report.pdf": FP1})
+    tracker.observe(2.0, {"report.pdf": FP2})
+    assert tracker.candidates(2.5) == []
+    assert tracker.candidates(2.999) == []
+    assert tracker.candidates(3.0) == [("report.pdf", FP2)]
+
+
+def test_tracker_excludes_inflight_names() -> None:
+    tracker = ReadinessTracker(settle_seconds=0.0)
+    tracker.observe(0.0, {"a.pdf": FP1, "b.pdf": FP2})
+    assert tracker.candidates(0.0, excluded=frozenset({"a.pdf"})) == [("b.pdf", FP2)]
+
+
+def test_tracker_ignored_file_stays_ignored_until_it_changes() -> None:
+    tracker = ReadinessTracker(settle_seconds=1.0)
+    tracker.observe(0.0, {"unknown.xyz": FP1})
+    assert tracker.candidates(1.0) == [("unknown.xyz", FP1)]
+    tracker.mark_ignored("unknown.xyz")
+    assert tracker.candidates(100.0) == []
+    tracker.observe(101.0, {"unknown.xyz": FP1})
+    assert tracker.candidates(101.0) == []
+    tracker.observe(102.0, {"unknown.xyz": FP2})
+    assert tracker.candidates(102.5) == []
+    assert tracker.candidates(103.0) == [("unknown.xyz", FP2)]
+
+
+def test_tracker_forgets_removed_file_and_its_ignored_state() -> None:
+    tracker = ReadinessTracker(settle_seconds=1.0)
+    tracker.observe(0.0, {"unknown.xyz": FP1})
+    tracker.mark_ignored("unknown.xyz")
+    tracker.observe(1.0, {})
+    assert tracker.fingerprint("unknown.xyz") is None
+    tracker.observe(2.0, {"unknown.xyz": FP1})
+    assert tracker.candidates(2.5) == []
+    assert tracker.candidates(3.0) == [("unknown.xyz", FP1)]
+
+
+def test_tracker_moved_file_is_forgotten_and_new_file_restarts_timer() -> None:
+    tracker = ReadinessTracker(settle_seconds=1.0)
+    tracker.observe(0.0, {"report.pdf": FP1})
+    assert tracker.candidates(1.0) == [("report.pdf", FP1)]
+    tracker.mark_moved("report.pdf")
+    assert tracker.fingerprint("report.pdf") is None
+    assert tracker.candidates(2.0) == []
+    tracker.observe(3.0, {"report.pdf": FP2})
+    assert tracker.candidates(3.5) == []
+    assert tracker.candidates(4.0) == [("report.pdf", FP2)]
+
+
+def test_tracker_mark_retry_waits_another_settle_period() -> None:
+    tracker = ReadinessTracker(settle_seconds=1.0)
+    tracker.observe(0.0, {"report.pdf": FP1})
+    assert tracker.candidates(1.0) == [("report.pdf", FP1)]
+    tracker.mark_retry("report.pdf", 1.0)
+    assert tracker.candidates(1.5) == []
+    assert tracker.candidates(2.0) == [("report.pdf", FP1)]
+
+
+def test_tracker_marks_on_missing_names_are_noops() -> None:
+    tracker = ReadinessTracker(settle_seconds=1.0)
+    tracker.mark_moved("missing.pdf")
+    tracker.mark_ignored("missing.pdf")
+    tracker.mark_retry("missing.pdf", 0.0)
+    assert tracker.candidates(10.0) == []
+
+
+def test_tracker_rejects_negative_settle_seconds() -> None:
+    with pytest.raises(ValueError, match="settle_seconds"):
+        ReadinessTracker(settle_seconds=-0.1)
+
+
+# ---------- 监控循环与后台整理 ----------
+
+
+def test_watcher_rejects_invalid_poll_interval_and_worker_count(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="poll_interval"):
+        Watcher(tmp_path, poll_interval=0)
+    with pytest.raises(ValueError, match="max_workers"):
+        Watcher(tmp_path, max_workers=0)
+
+
+class _StopAfterWaits:
+    def __init__(self, waits: int) -> None:
+        self._waits = waits
+        self.timeouts: list[float] = []
+
+    def is_set(self) -> bool:
+        return len(self.timeouts) >= self._waits
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None
+        self.timeouts.append(timeout)
+        return False
+
+
+def test_idle_loop_waits_poll_interval_between_scans(tmp_path: Path) -> None:
+    stop = _StopAfterWaits(3)
+    watcher = Watcher(tmp_path, poll_interval=0.25, settle_seconds=1.0)
+    watcher.run(stop)  # type: ignore[arg-type]
+    assert stop.timeouts == [0.25, 0.25, 0.25]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_start_organizes_existing_files_then_new_files(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    existing_pdf = _write(tmp_path / "report.pdf", "report")
+    existing_jpg = _write(tmp_path / "photo.jpg", "photo")
+    archived = _write(tmp_path / "文档" / "already.pdf", "already")
+    nested = _write(tmp_path / "自建文件夹" / "nested.pdf", "nested")
+    watcher, _results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    _wait_until(
+        lambda: (
+            (tmp_path / "文档" / "report.pdf").is_file()
+            and (tmp_path / "图片" / "photo.jpg").is_file()
+        )
+    )
+    assert not existing_pdf.exists()
+    assert not existing_jpg.exists()
+    assert (tmp_path / "文档" / "report.pdf").read_text(encoding="utf-8") == "report"
+    assert (tmp_path / "图片" / "photo.jpg").read_text(encoding="utf-8") == "photo"
+
+    new_file = _write(tmp_path / "new.png", "new")
+    _wait_until(lambda: (tmp_path / "图片" / "new.png").is_file())
+    assert not new_file.exists()
+    assert (tmp_path / "文档" / "already.pdf").read_text(encoding="utf-8") == "already"
+    assert archived.is_file()
+    assert nested.read_text(encoding="utf-8") == "nested"
+    assert sorted(path.name for path in (tmp_path / "文档").iterdir()) == [
+        "already.pdf",
+        "report.pdf",
+    ]
+    assert errors == []
+
+
+def test_incomplete_suffix_is_not_moved_until_renamed_to_complete_name(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    partial = _write(tmp_path / "movie.mkv.part", "partial")
+    _write(tmp_path / "report.pdf", "report")
+    watcher, _results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+    time.sleep(FAST_SETTLE * 3)
+    assert partial.is_file()
+    assert not (tmp_path / "视频").exists()
+
+    partial.rename(tmp_path / "movie.mkv")
+    _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
+    assert (tmp_path / "视频" / "movie.mkv").read_text(encoding="utf-8") == "partial"
+    assert not (tmp_path / "movie.mkv").exists()
+    assert errors == []
+
+
+def test_aria2_controlled_file_waits_until_control_file_is_removed(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    movie = _write(tmp_path / "movie.mkv", "movie")
+    control = _write(tmp_path / "movie.mkv.aria2", "control")
+    _write(tmp_path / "report.pdf", "report")
+    watcher, _results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+    time.sleep(FAST_SETTLE * 3)
+    assert movie.is_file()
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+
+    control.unlink()
+    _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
+    assert not movie.exists()
+    assert errors == []
+
+
+def test_growing_file_is_not_moved_while_being_written(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    target = _write(tmp_path / "growing.pdf", "start")
+    watcher, _results, errors = _make_watcher(tmp_path, settle_seconds=0.2)
+    watch_runner(watcher)
+
+    # 持续写入超过静默期（不留长间隔，避免慢机器上被误判为已完成）
+    deadline = time.monotonic() + 0.6
+    written = 0
+    while time.monotonic() < deadline:
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(f"-{written}")
+        written += 1
+        time.sleep(0.01)
+        assert target.is_file(), "文件仍在写入时不应被搬走"
+        assert not (tmp_path / "文档" / "growing.pdf").exists()
+
+    _wait_until(lambda: (tmp_path / "文档" / "growing.pdf").is_file())
+    assert (tmp_path / "文档" / "growing.pdf").read_text(encoding="utf-8") == (
+        "start" + "".join(f"-{index}" for index in range(written))
+    )
+    assert not target.exists()
+    assert errors == []
+
+
+def test_waiting_file_does_not_block_other_completed_files(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    slow = _write(tmp_path / "slow.pdf", "slow")
+    _write(tmp_path / "done.jpg", "done")
+    watcher, _results, errors = _make_watcher(tmp_path, settle_seconds=0.2)
+    watch_runner(watcher)
+
+    deadline = time.monotonic() + TIMEOUT
+    index = 0
+    while not (tmp_path / "图片" / "done.jpg").is_file() and time.monotonic() < deadline:
+        with slow.open("a", encoding="utf-8") as handle:
+            handle.write(f"{index}")
+        index += 1
+        time.sleep(0.005)
+
+    assert (tmp_path / "图片" / "done.jpg").is_file()
+    assert slow.is_file()
+    assert not (tmp_path / "文档" / "slow.pdf").exists()
+
+    _wait_until(lambda: (tmp_path / "文档" / "slow.pdf").is_file())
+    assert errors == []
+
+
+def test_slow_move_does_not_block_other_files_or_listening(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    slow = _write(tmp_path / "slow.pdf", "slow")
+    _write(tmp_path / "fast.jpg", "fast")
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_organizer(root, *, conflict_policy, rules, only):
+        if only == ["slow.pdf"]:
+            started.set()
+            release.wait(TIMEOUT)
+        return organize_directory(root, conflict_policy=conflict_policy, rules=rules, only=only)
+
+    watcher, _results, errors = _make_watcher(
+        tmp_path, organizer=blocking_organizer, max_workers=2, settle_seconds=0.05
+    )
+    try:
+        watch_runner(watcher)
+        assert started.wait(TIMEOUT), "slow.pdf 的移动没有开始"
+        _wait_until(lambda: (tmp_path / "图片" / "fast.jpg").is_file())
+        assert slow.is_file()
+        assert not (tmp_path / "文档" / "slow.pdf").exists()
+        release.set()
+        _wait_until(lambda: (tmp_path / "文档" / "slow.pdf").is_file())
+    finally:
+        release.set()
+    assert errors == []
+
+
+def test_file_changed_while_waiting_for_target_lock_is_deferred(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    _write(tmp_path / "first.pdf", "first")
+    _write(tmp_path / "second.pdf", "second")
+    organizer_entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def blocking_organizer(root, *, conflict_policy, rules, only):
+        calls.append(only[0])
+        if not organizer_entered.is_set():
+            organizer_entered.set()
+            release.wait(TIMEOUT)
+        return organize_directory(root, conflict_policy=conflict_policy, rules=rules, only=only)
+
+    watcher, _results, errors = _make_watcher(
+        tmp_path, organizer=blocking_organizer, max_workers=2, settle_seconds=0.3
+    )
+    real_target_lock = watcher._target_lock
+    lock_waiters = threading.Event()
+    attempts = 0
+
+    def tracking_target_lock(target_directory: Path | None) -> threading.Lock:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            lock_waiters.set()
+        return real_target_lock(target_directory)
+
+    watcher._target_lock = tracking_target_lock
+    try:
+        watch_runner(watcher)
+        assert organizer_entered.wait(TIMEOUT)
+        assert lock_waiters.wait(TIMEOUT)
+        holder = calls[0]
+        waiting_name = "second.pdf" if holder == "first.pdf" else "first.pdf"
+        original = "second" if waiting_name == "second.pdf" else "first"
+        waiting_path = tmp_path / waiting_name
+        waiting_target = tmp_path / "文档" / waiting_name
+
+        # 另一个文件正在等同一目标文件夹的移动锁时，向它追加写入。
+        with waiting_path.open("a", encoding="utf-8") as handle:
+            handle.write("-appended")
+        release.set()
+
+        holder_target = tmp_path / "文档" / holder
+        _wait_until(lambda: holder_target.is_file())
+        # 等锁的文件重新复核时发现状态已变，放弃本次移动，尚未交给整理逻辑。
+        assert calls == [holder]
+        assert waiting_path.is_file()
+        assert not waiting_target.exists()
+
+        # 后续按新的文件状态重新稳定后仍会被归档，追加的内容完整保留。
+        _wait_until(lambda: waiting_target.is_file())
+        assert waiting_target.read_text(encoding="utf-8") == f"{original}-appended"
+    finally:
+        release.set()
+    assert errors == []
+
+
+def test_restart_does_not_reorganize_archived_files_but_handles_new_same_name(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    _write(tmp_path / "report.pdf", "first")
+    first_watcher, _first_results, first_errors = _make_watcher(tmp_path)
+    first_run = watch_runner(first_watcher)
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+    archived = tmp_path / "文档" / "report.pdf"
+    archived_mtime = archived.stat().st_mtime_ns
+    first_run.stop.set()
+    first_run.join()
+
+    second_watcher, second_results, second_errors = _make_watcher(tmp_path)
+    watch_runner(second_watcher)
+    _write(tmp_path / "report.pdf", "second")
+    _wait_until(lambda: (tmp_path / "文档" / "report (1).pdf").is_file())
+    _wait_until(
+        lambda: any(
+            record.source.name == "report.pdf"
+            for result in second_results
+            for record in result.moved
+        )
+    )
+
+    assert archived.read_text(encoding="utf-8") == "first"
+    assert archived.stat().st_mtime_ns == archived_mtime
+    assert (tmp_path / "文档" / "report (1).pdf").read_text(encoding="utf-8") == "second"
+    assert sorted(path.name for path in (tmp_path / "文档").iterdir()) == [
+        "report (1).pdf",
+        "report.pdf",
+    ]
+    moved_sources = [record.source.name for result in second_results for record in result.moved]
+    assert moved_sources == ["report.pdf"]
+    assert first_errors == []
+    assert second_errors == []
+
+
+def test_watch_and_single_run_produce_same_result_with_custom_rules(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    user_rules = (
+        Rule(category="发票", name_regex=r"^发票.*\.pdf$"),
+        Rule(category="项目资料", extensions=(".zip",), target="归档/项目资料"),
+    )
+    rules = resolve_rules(user_rules)
+    watch_root = tmp_path / "watch"
+    single_root = tmp_path / "single"
+    for root in (watch_root, single_root):
+        _write(root / "发票-2026.pdf", "invoice-new")
+        _write(root / "发票" / "发票-2026.pdf", "invoice-old")
+        _write(root / "photo.JPG", "photo")
+        _write(root / "archive.zip", "zip")
+        _write(root / "unknown.xyz", "unknown")
+        _write(root / "video.mp4.part", "partial")
+
+    single = organize_directory(single_root, conflict_policy="overwrite", rules=rules)
+    watcher, results, errors = _make_watcher(watch_root, conflict_policy="overwrite", rules=rules)
+    watch_runner(watcher)
+    _wait_until(lambda: sum(result.moved_count for result in results) == 3)
+    assert _tree(watch_root) == _tree(single_root)
+
+    assert single.moved_count == 3
+    moved_sources = sorted(record.source.name for result in results for record in result.moved)
+    assert moved_sources == ["archive.zip", "photo.JPG", "发票-2026.pdf"]
+    assert errors == []
+
+
+def test_target_directory_error_is_reported_and_watch_keeps_running(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    blocked = _write(tmp_path / "blocked-target", "not a directory")
+    rules = resolve_rules((Rule(category="PDF", extensions=(".pdf",), target=str(blocked)),))
+    report = _write(tmp_path / "report.pdf", "report")
+    watcher, _results, errors = _make_watcher(tmp_path, rules=rules)
+    watch_runner(watcher)
+
+    _wait_until(lambda: bool(errors))
+    assert isinstance(errors[0], TargetDirectoryError)
+    assert report.is_file()
+
+    _write(tmp_path / "photo.jpg", "photo")
+    _wait_until(lambda: (tmp_path / "图片" / "photo.jpg").is_file())
+    assert report.is_file()
+
+
+def test_move_failure_is_retried_after_next_settle_period(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    _write(tmp_path / "report.pdf", "report")
+    attempts: list[str] = []
+
+    def flaky_organizer(root, *, conflict_policy, rules, only):
+        attempts.extend(only)
+        if len(attempts) == 1:
+            path = root / only[0]
+            skipped = SkipRecord(path=path, reason=f"{REASON_MOVE_FAILED_PREFIX}目标被占用")
+            return OrganizeResult(root=root, skipped=(skipped,))
+        return organize_directory(root, conflict_policy=conflict_policy, rules=rules, only=only)
+
+    watcher, results, errors = _make_watcher(tmp_path, organizer=flaky_organizer)
+    watch_runner(watcher)
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+
+    assert attempts == ["report.pdf", "report.pdf"]
+    assert any(result.skipped for result in results)
+    assert errors == []
+
+
+def test_unknown_file_is_attempted_once_and_stays_in_root(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    unknown = _write(tmp_path / "notes.xyz", "unknown")
+    calls: list[str] = []
+
+    def counting_organizer(root, *, conflict_policy, rules, only):
+        calls.extend(only)
+        return organize_directory(root, conflict_policy=conflict_policy, rules=rules, only=only)
+
+    watcher, results, errors = _make_watcher(tmp_path, organizer=counting_organizer)
+    watch_runner(watcher)
+    _wait_until(lambda: any(result.skipped for result in results))
+
+    _write(tmp_path / "report.pdf", "report")
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+
+    assert calls.count("notes.xyz") == 1
+    assert unknown.read_text(encoding="utf-8") == "unknown"
+    skipped = [skip for result in results for skip in result.skipped]
+    assert [skip.path.name for skip in skipped] == ["notes.xyz"]
+    assert skipped[0].reason == REASON_UNKNOWN
+    assert errors == []
+
+
+def test_organizer_error_without_handler_propagates(tmp_path: Path) -> None:
+    _write(tmp_path / "report.pdf", "report")
+
+    def failing_organizer(root, *, conflict_policy, rules, only):
+        raise TargetDirectoryError("目标目录不可写")
+
+    watcher = Watcher(
+        tmp_path,
+        poll_interval=FAST_POLL,
+        settle_seconds=FAST_SETTLE,
+        organizer=failing_organizer,
+    )
+    stop = threading.Event()
+    raised: list[BaseException] = []
+
+    def run_watcher() -> None:
+        try:
+            watcher.run(stop)
+        except BaseException as exc:
+            raised.append(exc)
+
+    thread = threading.Thread(target=run_watcher, daemon=True)
+    thread.start()
+    try:
+        _wait_until(lambda: bool(raised))
+    finally:
+        stop.set()
+        thread.join(TIMEOUT)
+    assert len(raised) == 1
+    assert isinstance(raised[0], TargetDirectoryError)
+    assert "目标目录不可写" in str(raised[0])
+    assert (tmp_path / "report.pdf").is_file()
+
+
+# ---------- 单实例锁 ----------
+
+
+def test_lock_is_exclusive_until_released(tmp_path: Path) -> None:
+    lock_path = tmp_path / "watch.lock"
+    first = InstanceLock(lock_path, root=tmp_path)
+    second = InstanceLock(lock_path)
+    assert not first.held
+    assert first.try_acquire()
+    assert first.held
+    assert first.try_acquire()
+    assert not second.try_acquire()
+    assert not second.held
+    first.release()
+    assert not first.held
+    first.release()
+    assert second.try_acquire()
+    second.release()
+
+
+def test_lock_owner_metadata_is_readable_while_locked(tmp_path: Path) -> None:
+    lock_path = tmp_path / "nested" / "watch.lock"
+    lock = InstanceLock(lock_path, root=tmp_path)
+    assert lock.try_acquire()
+    try:
+        assert read_lock_owner(lock_path) == (os.getpid(), str(tmp_path))
+    finally:
+        lock.release()
+
+
+def test_read_lock_owner_returns_none_for_missing_or_invalid_file(tmp_path: Path) -> None:
+    assert read_lock_owner(tmp_path / "missing.lock") is None
+    assert read_lock_owner(_write(tmp_path / "corrupt.lock", "not json")) is None
+    assert read_lock_owner(_write(tmp_path / "list.lock", "[1, 2]")) is None
+    assert read_lock_owner(_write(tmp_path / "wrong.lock", '{"pid": "x", "root": 1}')) is None
+    assert read_lock_owner(_write(tmp_path / "bool.lock", '{"pid": true}')) is None
+
+
+def test_lock_path_error_is_reported_as_watch_error(tmp_path: Path) -> None:
+    blocked = _write(tmp_path / "not-a-directory", "file")
+    lock = InstanceLock(blocked / "watch.lock")
+    with pytest.raises(WatchError, match="单实例锁文件"):
+        lock.try_acquire()
+
+
+def test_default_watch_lock_path_uses_user_config_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "pouchy.config.default_config_path", lambda: tmp_path / "pouchy" / "config.toml"
+    )
+    assert default_watch_lock_path() == tmp_path / "pouchy" / "watch.lock"
+
+
+def test_watch_directory_rejects_second_instance_without_organizing(tmp_path: Path) -> None:
+    lock_path = tmp_path / "watch.lock"
+    root = tmp_path / "downloads"
+    report = _write(root / "report.pdf", "report")
+    holder = InstanceLock(lock_path, root=root)
+    assert holder.try_acquire()
+    try:
+        with pytest.raises(AlreadyRunningError) as exc_info:
+            watch_directory(root, lock_path=lock_path)
+        message = str(exc_info.value)
+        assert "已有常驻实例正在运行" in message
+        assert str(os.getpid()) in message
+        assert str(root) in message
+        assert report.is_file()
+        assert not (root / "文档").exists()
+    finally:
+        holder.release()
+
+    stop = threading.Event()
+    stop.set()
+    watch_directory(root, lock_path=lock_path, stop_event=stop)
+    probe = InstanceLock(lock_path)
+    assert probe.try_acquire()
+    probe.release()
+
+
+def test_watch_directory_rejects_missing_or_non_directory_root(tmp_path: Path) -> None:
+    with pytest.raises(WatchError, match="监控目录不存在或不是目录"):
+        watch_directory(tmp_path / "missing", lock_path=tmp_path / "watch.lock")
+    file_path = _write(tmp_path / "report.pdf")
+    with pytest.raises(WatchError, match="监控目录不存在或不是目录"):
+        watch_directory(file_path, lock_path=tmp_path / "watch.lock")
+
+
+def test_watch_directory_reports_unreadable_root_at_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(tmp_path / "report.pdf", "report")
+    real_scandir = os.scandir
+
+    def failing_scandir(path: object) -> object:
+        if Path(path) == tmp_path:
+            raise PermissionError("拒绝访问")
+        return real_scandir(path)
+
+    monkeypatch.setattr("pouchy.watch.os.scandir", failing_scandir)
+    lock_path = tmp_path / "watch.lock"
+
+    with pytest.raises(WatchError) as exc_info:
+        watch_directory(tmp_path, lock_path=lock_path)
+
+    message = str(exc_info.value)
+    assert "无法读取监控目录" in message
+    assert str(tmp_path) in message
+    assert "拒绝访问" in message
+    assert (tmp_path / "report.pdf").is_file()
+    assert not (tmp_path / "文档").exists()
+    assert not lock_path.exists()
+
+
+def test_target_lock_key_resolves_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = tmp_path / "real-target"
+    real.mkdir()
+    alias = tmp_path / "alias-target"
+    try:
+        alias.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        original_realpath = os.path.realpath
+
+        def fake_realpath(path: object) -> str:
+            if Path(path) == alias:
+                return str(real)
+            return original_realpath(path)
+
+        monkeypatch.setattr("pouchy.watch.os.path.realpath", fake_realpath)
+
+    watcher = Watcher(tmp_path)
+    other = tmp_path / "other-target"
+    other.mkdir()
+
+    assert watcher._target_lock(alias) is watcher._target_lock(real)
+    assert watcher._target_lock(real) is not watcher._target_lock(other)
+    assert watcher._target_lock(None) is watcher._target_lock(None)
+
+
+def test_watch_directory_rejects_invalid_conflict_policy(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="冲突策略"):
+        watch_directory(tmp_path, conflict_policy="bogus", lock_path=tmp_path / "watch.lock")
+
+
+def test_watch_directory_starts_organizes_stops_and_releases_lock(tmp_path: Path) -> None:
+    _write(tmp_path / "report.pdf", "report")
+    stop = threading.Event()
+    started: list[bool] = []
+    results: list[OrganizeResult] = []
+
+    def on_result(result: OrganizeResult) -> None:
+        results.append(result)
+        stop.set()
+
+    thread = threading.Thread(
+        target=watch_directory,
+        args=(tmp_path,),
+        kwargs={
+            "poll_interval": FAST_POLL,
+            "settle_seconds": FAST_SETTLE,
+            "lock_path": tmp_path / "watch.lock",
+            "stop_event": stop,
+            "on_start": lambda: started.append(True),
+            "on_result": on_result,
+            "max_workers": 1,
+        },
+        daemon=True,
+    )
+    thread.start()
+    thread.join(TIMEOUT)
+    assert not thread.is_alive(), "watch_directory 在收到停止信号后没有退出"
+    assert started == [True]
+    assert [record.source.name for result in results for record in result.moved] == ["report.pdf"]
+    assert (tmp_path / "文档" / "report.pdf").is_file()
+    probe = InstanceLock(tmp_path / "watch.lock")
+    assert probe.try_acquire()
+    probe.release()
