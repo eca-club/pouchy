@@ -7,7 +7,7 @@ import os
 import shutil
 import stat
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,10 +76,14 @@ def organize_directory(
     *,
     conflict_policy: str = DEFAULT_CONFLICT_POLICY,
     rules: Sequence[Rule] | None = None,
+    only: Collection[str] | None = None,
 ) -> OrganizeResult:
     """整理 ``root`` 根目录第一层的文件，不进入任何子文件夹。
 
     ``rules`` 为按优先级排列的规则；``None`` 时使用内置默认规则。
+    ``only`` 给出时只考虑根目录中文件名在其中的条目，其余条目完全忽略
+    （不移动，也不计入结果），供常驻监控按已稳定的文件分批整理；
+    ``None`` 时处理根目录中的全部条目。
     未完成/临时文件、带同名 ``.aria2`` 控制文件的文件、没有命中任何规则的文件留在原处；
     其余文件按命中规则移入对应目标目录。``conflict_policy`` 决定同名冲突的处理：
     ``rename``（默认）改名为 ``名称 (1).扩展名``，``overwrite`` 覆盖目标同名文件
@@ -93,6 +97,7 @@ def organize_directory(
     if conflict_policy not in CONFLICT_POLICIES:
         allowed = "、".join(CONFLICT_POLICIES)
         raise ValueError(f"冲突策略必须是 {allowed} 之一，当前为 {conflict_policy!r}")
+    only_names = None if only is None else frozenset(only)
 
     root = Path(root)
     try:
@@ -112,10 +117,12 @@ def organize_directory(
         raise RootDirectoryError(f"无法读取整理目录：{root}（{exc}）") from exc
     try:
         for entry in entries:
+            if only_names is not None and entry.name not in only_names:
+                continue
             if not entry.is_file():
                 continue
 
-            reason = _incomplete_reason(root, entry)
+            reason = incomplete_reason(root, entry)
             if reason is not None:
                 skipped.append(SkipRecord(path=entry, reason=reason))
                 continue
@@ -441,7 +448,13 @@ def _remove_temp_after_failure(temp_path: Path) -> str:
     return ""
 
 
-def _incomplete_reason(root: Path, entry: Path) -> str | None:
+def incomplete_reason(root: Path, entry: Path) -> str | None:
+    """返回根目录条目当前不宜整理的原因；``None`` 表示通过基础完成判定。
+
+    这是单次整理与常驻监控共用的「是否可整理」判断：带临时/未完成后缀，
+    或存在同名 ``.aria2`` 控制文件时返回对应原因。检查文件属性时的
+    ``OSError`` 由调用方处理（单次整理按目录不可读报错，常驻监控留待下次检查）。
+    """
     if entry.suffix.lower() in INCOMPLETE_SUFFIXES:
         return REASON_INCOMPLETE
     if (root / f"{entry.name}{ARIA2_SUFFIX}").exists():
