@@ -22,6 +22,10 @@ docs/            文档索引与需求占位；README 只放一屏，细节进�
 | 格式检查 | `ruff format --check .` |
 | 测试 | `pytest` |
 
+## 团队容量
+
+每个冲刺纳入的任务功能点总和上限为 24：`size/s` = 1、`size/m` = 2、`size/l` = 4。`size/xl` 不得直接纳入冲刺，须先拆分为更小条目。
+
 ## 提交
 
 - 格式：`<type>(<scope>): <中文描述>`，type ∈ `feat fix docs chore refactor test`
