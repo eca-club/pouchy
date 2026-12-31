@@ -72,10 +72,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     root = args.path if args.path is not None else default_download_dir()
-    if not root.exists():
+    try:
+        exists = root.exists()
+        is_dir = root.is_dir() if exists else False
+    except OSError as exc:
+        print(f"错误：无法读取整理目录：{root}（{exc}）", file=sys.stderr)
+        return 2
+    if not exists:
         print(f"错误：整理目录不存在：{root}", file=sys.stderr)
         return 2
-    if not root.is_dir():
+    if not is_dir:
         print(f"错误：整理路径不是目录：{root}", file=sys.stderr)
         return 2
 

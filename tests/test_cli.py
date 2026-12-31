@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import os
-import shutil
 from pathlib import Path
 
 import pytest
@@ -136,6 +135,66 @@ def test_cli_unreadable_root_reports_error_and_moves_nothing(
     assert not (downloads / "图片").exists()
 
 
+@pytest.mark.parametrize("method", ["exists", "is_dir"])
+def test_cli_root_check_permission_error_reports_friendly_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    method: str,
+) -> None:
+    downloads = tmp_path / "downloads"
+    source = _write(downloads / "report.pdf", "report")
+    real_method = getattr(Path, method)
+
+    def failing_method(self: Path, *args: object, **kwargs: object) -> object:
+        if self == downloads:
+            raise PermissionError("无法访问父目录")
+        return real_method(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, failing_method)
+
+    assert main([str(downloads)]) == 2
+
+    captured = capsys.readouterr()
+    assert "错误：" in captured.err
+    assert "无法读取整理目录" in captured.err
+    assert str(downloads) in captured.err
+    assert "无法访问父目录" in captured.err
+    assert captured.out == ""
+    assert os.listdir(downloads) == ["report.pdf"]
+    assert source.read_text(encoding="utf-8") == "report"
+    assert not (downloads / "文档").exists()
+
+
+def test_cli_entry_read_error_reports_friendly_error_and_moves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    source = _write(downloads / "report.pdf", "report")
+    _write(downloads / "photo.jpg", "photo")
+    real_is_file = Path.is_file
+
+    def failing_is_file(self: Path, *args: object, **kwargs: object) -> bool:
+        if self == source:
+            raise PermissionError("无法读取条目属性")
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", failing_is_file)
+
+    assert main([str(downloads)]) == 2
+
+    captured = capsys.readouterr()
+    assert "错误：" in captured.err
+    assert "无法读取整理目录" in captured.err
+    assert str(downloads) in captured.err
+    assert "无法读取条目属性" in captured.err
+    assert captured.out == ""
+    assert sorted(os.listdir(downloads)) == ["photo.jpg", "report.pdf"]
+    assert source.read_text(encoding="utf-8") == "report"
+    assert not (downloads / "文档").exists()
+    assert not (downloads / "图片").exists()
+
+
 def test_cli_default_policy_renames_when_config_is_missing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -256,14 +315,14 @@ def test_cli_move_failure_is_reported_in_summary(
     downloads = tmp_path / "downloads"
     _write(downloads / "broken.pdf", "broken")
     _write(downloads / "photo.png", "photo")
-    real_move = shutil.move
+    real_rename = os.rename
 
-    def flaky_move(src: str, dst: str, *args: object, **kwargs: object) -> object:
+    def flaky_rename(src: object, dst: object) -> None:
         if Path(src).name == "broken.pdf":
             raise PermissionError("目标不可写")
-        return real_move(src, dst, *args, **kwargs)
+        real_rename(src, dst)
 
-    monkeypatch.setattr("pouchy.organizer.shutil.move", flaky_move)
+    monkeypatch.setattr("pouchy.organizer.os.rename", flaky_rename)
 
     assert main([str(downloads)]) == 0
 

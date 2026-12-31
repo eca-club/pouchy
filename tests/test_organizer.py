@@ -260,6 +260,88 @@ def test_unreadable_root_raises_and_moves_nothing(
     assert not (downloads / "图片").exists()
 
 
+def test_root_is_dir_permission_error_raises_root_directory_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    source = _write(downloads / "report.pdf", "report")
+    real_is_dir = Path.is_dir
+
+    def failing_is_dir(self: Path, *args: object, **kwargs: object) -> bool:
+        if self == downloads:
+            raise PermissionError("无法访问父目录")
+        return real_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", failing_is_dir)
+
+    with pytest.raises(RootDirectoryError) as exc_info:
+        organize_directory(downloads)
+
+    message = str(exc_info.value)
+    assert "无法读取整理目录" in message
+    assert str(downloads) in message
+    assert "无法访问父目录" in message
+    assert source.read_text(encoding="utf-8") == "report"
+    assert not (downloads / "文档").exists()
+
+
+def test_entry_is_file_permission_error_raises_root_directory_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    source = _write(downloads / "report.pdf", "report")
+    photo = _write(downloads / "photo.jpg", "photo")
+    real_is_file = Path.is_file
+
+    def failing_is_file(self: Path, *args: object, **kwargs: object) -> bool:
+        if self == source:
+            raise PermissionError("无法读取条目属性")
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", failing_is_file)
+
+    with pytest.raises(RootDirectoryError) as exc_info:
+        organize_directory(downloads)
+
+    message = str(exc_info.value)
+    assert "无法读取整理目录" in message
+    assert str(downloads) in message
+    assert "无法读取条目属性" in message
+    assert source.read_text(encoding="utf-8") == "report"
+    assert photo.read_text(encoding="utf-8") == "photo"
+    assert not (downloads / "文档").exists()
+    assert not (downloads / "图片").exists()
+
+
+def test_aria2_check_permission_error_raises_root_directory_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = tmp_path / "downloads"
+    source = _write(downloads / "report.pdf", "report")
+    photo = _write(downloads / "photo.jpg", "photo")
+    aria2_path = downloads / "report.pdf.aria2"
+    real_exists = Path.exists
+
+    def failing_exists(self: Path, *args: object, **kwargs: object) -> bool:
+        if self == aria2_path:
+            raise PermissionError("无法检查控制文件")
+        return real_exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", failing_exists)
+
+    with pytest.raises(RootDirectoryError) as exc_info:
+        organize_directory(downloads)
+
+    message = str(exc_info.value)
+    assert "无法读取整理目录" in message
+    assert str(downloads) in message
+    assert "无法检查控制文件" in message
+    assert source.read_text(encoding="utf-8") == "report"
+    assert photo.read_text(encoding="utf-8") == "photo"
+    assert not (downloads / "文档").exists()
+    assert not (downloads / "图片").exists()
+
+
 def test_default_conflict_policy_is_rename(tmp_path: Path) -> None:
     folder = tmp_path / "文档"
     existing = _write(folder / "report.pdf", "existing")
@@ -418,14 +500,14 @@ def test_move_failure_does_not_abort_other_files(
     broken = _write(tmp_path / "broken.pdf", "broken")
     _write(tmp_path / "good.pdf", "good")
     _write(tmp_path / "photo.png", "photo")
-    real_move = shutil.move
+    real_rename = os.rename
 
-    def flaky_move(src: str, dst: str, *args: object, **kwargs: object) -> object:
+    def flaky_rename(src: object, dst: object) -> None:
         if Path(src).name == "broken.pdf":
             raise PermissionError("目标不可写")
-        return real_move(src, dst, *args, **kwargs)
+        real_rename(src, dst)
 
-    monkeypatch.setattr("pouchy.organizer.shutil.move", flaky_move)
+    monkeypatch.setattr("pouchy.organizer.os.rename", flaky_rename)
 
     result = organize_directory(tmp_path)
 
@@ -445,46 +527,64 @@ def test_failed_move_cleans_up_destination_copy(
 ) -> None:
     source = _write(tmp_path / "broken.pdf", "broken")
     folder = tmp_path / "文档"
+    destination = folder / "broken.pdf"
+    real_rename = os.rename
+    real_unlink = Path.unlink
 
-    def copy_then_fail(src: str, dst: str, *args: object, **kwargs: object) -> None:
-        Path(dst).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
-        raise PermissionError("无法删除源文件")
+    def cross_device_rename(src: object, dst: object) -> None:
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename(src, dst)
 
-    monkeypatch.setattr("pouchy.organizer.shutil.move", copy_then_fail)
+    def failing_source_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            raise PermissionError("无法删除源文件")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.os.rename", cross_device_rename)
+    monkeypatch.setattr(Path, "unlink", failing_source_unlink)
 
     result = organize_directory(tmp_path)
 
     assert result.moved_count == 0
     assert result.skipped_count == 1
     assert source.read_text(encoding="utf-8") == "broken"
-    assert not (folder / "broken.pdf").exists()
+    assert not destination.exists()
     assert result.skipped[0].reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "无法删除源文件" in result.skipped[0].reason
+    assert sorted(item.name for item in folder.iterdir() if item.is_file()) == []
 
 
 def test_failed_destination_cleanup_is_reported_in_skip_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = _write(tmp_path / "broken.pdf", "broken")
+    destination = tmp_path / "文档" / "broken.pdf"
+    real_rename = os.rename
     real_unlink = Path.unlink
 
     def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
-        if self.name == "broken.pdf" and self.parent.name == "文档":
+        if self == source:
+            raise PermissionError("无法删除源文件")
+        if self == destination:
             raise PermissionError("清理被拒绝")
         real_unlink(self, *args, **kwargs)
 
-    def copy_then_fail(src: str, dst: str, *args: object, **kwargs: object) -> None:
-        Path(dst).write_text(Path(src).read_text(encoding="utf-8"), encoding="utf-8")
-        raise PermissionError("无法删除源文件")
+    def cross_device_rename(src: object, dst: object) -> None:
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename(src, dst)
 
-    monkeypatch.setattr("pouchy.organizer.shutil.move", copy_then_fail)
+    monkeypatch.setattr("pouchy.organizer.os.rename", cross_device_rename)
     monkeypatch.setattr(Path, "unlink", failing_unlink)
 
     result = organize_directory(tmp_path)
 
     assert result.moved_count == 0
     assert source.exists()
-    assert (tmp_path / "文档" / "broken.pdf").read_text(encoding="utf-8") == "broken"
+    assert destination.read_text(encoding="utf-8") == "broken"
     assert "清理失败" in result.skipped[0].reason
+    assert "清理被拒绝" in result.skipped[0].reason
 
 
 def test_failed_move_keeps_different_concurrent_destination_file(
@@ -492,20 +592,195 @@ def test_failed_move_keeps_different_concurrent_destination_file(
 ) -> None:
     source = _write(tmp_path / "broken.pdf", "broken")
     folder = tmp_path / "文档"
+    destination = folder / "broken.pdf"
+    real_rename = os.rename
+    real_unlink = Path.unlink
 
-    def write_other_then_fail(src: str, dst: str, *args: object, **kwargs: object) -> None:
-        Path(dst).write_text("written by another process", encoding="utf-8")
-        raise PermissionError("无法移动")
+    def cross_device_rename(src: object, dst: object) -> None:
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename(src, dst)
 
-    monkeypatch.setattr("pouchy.organizer.shutil.move", write_other_then_fail)
+    def racing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            destination.write_text("written by another process", encoding="utf-8")
+            raise PermissionError("无法移动")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.os.rename", cross_device_rename)
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
 
     result = organize_directory(tmp_path)
 
     assert result.moved_count == 0
     assert result.skipped_count == 1
     assert source.read_text(encoding="utf-8") == "broken"
-    assert (folder / "broken.pdf").read_text(encoding="utf-8") == "written by another process"
+    assert destination.read_text(encoding="utf-8") == "written by another process"
     assert "未清理以避免误删" in result.skipped[0].reason
+    assert "无法移动" in result.skipped[0].reason
+
+
+def test_cross_device_move_copies_content_and_removes_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "report.pdf", "report")
+    destination = tmp_path / "文档" / "report.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 1
+    assert result.skipped_count == 0
+    assert destination.read_text(encoding="utf-8") == "report"
+    assert not source.exists()
+    assert sorted(item.name for item in (tmp_path / "文档").iterdir()) == ["report.pdf"]
+
+
+def test_cross_device_move_copy_failure_cleans_owned_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "report.pdf", "report")
+    destination = tmp_path / "文档" / "report.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+
+    def failing_copy(src_file: object, dst_file: object, *args: object, **kwargs: object) -> None:
+        dst_file.write(b"partial")  # type: ignore[attr-defined]
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("pouchy.organizer.shutil.copyfileobj", failing_copy)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "report"
+    assert not destination.exists()
+    assert list((tmp_path / "文档").iterdir()) == []
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "No space left on device" in reason
+
+
+def test_failed_move_keeps_identical_concurrent_destination_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "broken.pdf", "same content")
+    destination = tmp_path / "文档" / "broken.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    real_unlink = Path.unlink
+
+    def racing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            # 另一进程在本次副本与清理之间替换目标，内容与源文件完全相同。
+            destination.unlink()
+            destination.write_text("same content", encoding="utf-8")
+            raise PermissionError("无法删除源文件")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "same content"
+    assert destination.read_text(encoding="utf-8") == "same content"
+    assert "未清理以避免误删" in result.skipped[0].reason
+    assert "无法删除源文件" in result.skipped[0].reason
+
+
+def test_failed_move_keeps_identical_in_place_rewritten_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "broken.pdf", "same content")
+    destination = tmp_path / "文档" / "broken.pdf"
+    _patch_cross_device_rename(monkeypatch, source)
+    real_unlink = Path.unlink
+
+    def racing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == source:
+            destination.write_text("same content", encoding="utf-8")
+            written_ns = destination.stat().st_mtime_ns + 1_000_000_000
+            os.utime(destination, ns=(written_ns, written_ns))
+            raise PermissionError("无法删除源文件")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", racing_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "same content"
+    assert destination.read_text(encoding="utf-8") == "same content"
+    assert "未清理以避免误删" in result.skipped[0].reason
+
+
+def test_move_failure_keeps_same_content_destination_created_by_other_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _write(tmp_path / "report.pdf", "same")
+    destination = tmp_path / "文档" / "report.pdf"
+    real_open = os.open
+    _patch_cross_device_rename(monkeypatch, source)
+
+    def racing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if Path(path) == destination and flags & os.O_EXCL:
+            # 另一进程在本次独占创建目标之前，先放下了内容相同的同名文件。
+            descriptor = real_open(
+                destination,
+                os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0),
+                0o666,
+            )
+            os.write(descriptor, b"same")
+            os.close(descriptor)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("pouchy.organizer.os.open", racing_open)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 0
+    assert result.skipped_count == 1
+    assert source.read_text(encoding="utf-8") == "same"
+    assert destination.read_text(encoding="utf-8") == "same"
+    assert result.skipped[0].reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "未覆盖" in result.skipped[0].reason
+    assert sorted(item.name for item in (tmp_path / "文档").iterdir()) == ["report.pdf"]
+
+
+def test_cleanup_failure_does_not_abort_other_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = _write(tmp_path / "broken.pdf", "broken")
+    _write(tmp_path / "good.pdf", "good")
+    _write(tmp_path / "photo.png", "photo")
+    destination = tmp_path / "文档" / "broken.pdf"
+    _patch_cross_device_rename(monkeypatch, broken)
+    real_unlink = Path.unlink
+
+    def failing_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == broken:
+            raise PermissionError("无法删除源文件")
+        if self == destination:
+            raise PermissionError("清理被拒绝")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved_count == 2
+    assert result.skipped_count == 1
+    assert (tmp_path / "文档" / "good.pdf").read_text(encoding="utf-8") == "good"
+    assert (tmp_path / "图片" / "photo.png").read_text(encoding="utf-8") == "photo"
+    assert broken.read_text(encoding="utf-8") == "broken"
+    assert destination.read_text(encoding="utf-8") == "broken"
+    reason = result.skipped[0].reason
+    assert reason.startswith(REASON_MOVE_FAILED_PREFIX)
+    assert "移动失败：" in reason
+    assert "清理失败" in reason
+    assert "清理被拒绝" in reason
 
 
 def test_target_directory_creation_failure_aborts_before_moving_any_file(
@@ -746,6 +1021,18 @@ def test_custom_target_conflict_uses_configured_conflict_policy(tmp_path: Path) 
     assert result.moved[0].destination == external / "archive (1).zip"
     assert old.read_text(encoding="utf-8") == "old"
     assert (external / "archive (1).zip").read_text(encoding="utf-8") == "new"
+
+
+def _patch_cross_device_rename(monkeypatch: pytest.MonkeyPatch, source: Path) -> None:
+    """模拟源文件在另一文件系统：源 -> 目标的 os.rename 报 EXDEV。"""
+    real_rename = os.rename
+
+    def fake_rename(src: object, dst: object) -> None:
+        if Path(src) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_rename(src, dst)
+
+    monkeypatch.setattr("pouchy.organizer.os.rename", fake_rename)
 
 
 def _patch_cross_device_replace(
