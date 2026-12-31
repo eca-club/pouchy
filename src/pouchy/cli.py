@@ -16,13 +16,26 @@ from pouchy.organizer import (
     TargetDirectoryError,
     organize_directory,
 )
+from pouchy.watch import WatchError, watch_directory
 
 DESCRIPTION = "Pouchy 仓鼠管家：把下载目录根目录的文件按规则归档到目标文件夹。"
+COMMANDS_HELP = (
+    "子命令：\n"
+    "  watch    常驻监控下载目录，新文件完成后自动归档\n"
+    "           用法：pouchy watch [目录] [--config 文件]"
+)
+CONFIG_HELP = "配置文件路径；省略时读取用户配置目录下的 pouchy/config.toml（不存在则用默认值）"
+_OPTIONS_WITH_VALUE = ("--config",)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造命令行参数解析器。"""
-    parser = argparse.ArgumentParser(prog="pouchy", description=DESCRIPTION)
+    """构造单次整理的命令行参数解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="pouchy",
+        description=DESCRIPTION,
+        epilog=COMMANDS_HELP,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "path",
         nargs="?",
@@ -33,7 +46,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         metavar="文件",
-        help="配置文件路径；省略时读取用户配置目录下的 pouchy/config.toml（不存在则用默认值）",
+        help=CONFIG_HELP,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser
+
+
+def build_watch_parser() -> argparse.ArgumentParser:
+    """构造常驻监控子命令的参数解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="pouchy watch",
+        description=(
+            "常驻监控下载目录：先整理根目录已有的已完成文件，之后新文件完成后自动归档。"
+            "按 Ctrl+C 停止。"
+        ),
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        help="要监控的目录；省略时使用当前系统的默认下载目录",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        metavar="文件",
+        help=CONFIG_HELP,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
@@ -61,10 +99,41 @@ def format_summary(result: OrganizeResult) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """命令行主入口：执行一次整理并输出摘要。"""
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _first_positional_index(arguments: Sequence[str]) -> int | None:
+    """返回第一个位置参数的下标；跳过选项与 ``--config`` 的取值。
+
+    遇到 ``--`` 时返回 None：其后的词按路径处理，可用来传入名字恰好是子命令的目录。
+    """
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        if token == "--":
+            return None
+        if token in _OPTIONS_WITH_VALUE:
+            index += 2
+            continue
+        if token.startswith("-") and token != "-":
+            index += 1
+            continue
+        return index
+    return None
+
+
+def _checked_directory_error(root: Path, *, label: str) -> str | None:
+    """检查目录是否存在且为目录；返回中文错误信息，正常时返回 None。"""
+    try:
+        exists = root.exists()
+        is_dir = root.is_dir() if exists else False
+    except OSError as exc:
+        return f"错误：无法读取{label}目录：{root}（{exc}）"
+    if not exists:
+        return f"错误：{label}目录不存在：{root}"
+    if not is_dir:
+        return f"错误：{label}路径不是目录：{root}"
+    return None
+
+
+def _run_watch(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
     except ConfigError as exc:
@@ -72,17 +141,57 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     root = args.path if args.path is not None else default_download_dir()
+    error = _checked_directory_error(root, label="监控")
+    if error is not None:
+        print(error, file=sys.stderr)
+        return 2
+
+    def show_start() -> None:
+        print(f"正在监控：{root}（按 Ctrl+C 停止）", flush=True)
+
+    def show_result(result: OrganizeResult) -> None:
+        print(format_summary(result), flush=True)
+
+    def show_error(exc: Exception) -> None:
+        print(f"错误：{exc}（将继续监控）", file=sys.stderr, flush=True)
+
     try:
-        exists = root.exists()
-        is_dir = root.is_dir() if exists else False
-    except OSError as exc:
-        print(f"错误：无法读取整理目录：{root}（{exc}）", file=sys.stderr)
+        watch_directory(
+            root,
+            conflict_policy=config.conflict_policy,
+            rules=config.effective_rules(),
+            on_start=show_start,
+            on_result=show_result,
+            on_error=show_error,
+        )
+    except WatchError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
         return 2
-    if not exists:
-        print(f"错误：整理目录不存在：{root}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("已停止常驻监控。")
+        return 0
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """命令行主入口：第一个位置参数是子命令名时分派子命令，否则执行一次整理。"""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    position = _first_positional_index(arguments)
+    if position is not None and arguments[position] == "watch":
+        args = build_watch_parser().parse_args(arguments[:position] + arguments[position + 1 :])
+        return _run_watch(args)
+
+    args = build_parser().parse_args(arguments)
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
         return 2
-    if not is_dir:
-        print(f"错误：整理路径不是目录：{root}", file=sys.stderr)
+
+    root = args.path if args.path is not None else default_download_dir()
+    error = _checked_directory_error(root, label="整理")
+    if error is not None:
+        print(error, file=sys.stderr)
         return 2
 
     try:
