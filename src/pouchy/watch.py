@@ -24,6 +24,7 @@ from pouchy import config
 from pouchy.config import CONFLICT_POLICIES, DEFAULT_CONFLICT_POLICY
 from pouchy.organizer import (
     REASON_ARIA2,
+    REASON_ARIA2_INCOMPLETE,
     REASON_INCOMPLETE,
     REASON_MOVE_FAILED_PREFIX,
     OrganizeResult,
@@ -467,9 +468,11 @@ class Watcher:
         if skip is None:
             self._tracker.mark_retry(name, now)
             return
-        if skip.reason in (REASON_INCOMPLETE, REASON_ARIA2) or skip.reason.startswith(
-            REASON_MOVE_FAILED_PREFIX
-        ):
+        if skip.reason in (
+            REASON_INCOMPLETE,
+            REASON_ARIA2,
+            REASON_ARIA2_INCOMPLETE,
+        ) or skip.reason.startswith(REASON_MOVE_FAILED_PREFIX):
             self._tracker.mark_retry(name, now)
             return
         self._tracker.mark_ignored(name)

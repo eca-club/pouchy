@@ -43,6 +43,24 @@ def _write(path: Path, content: str = "x") -> Path:
     return path
 
 
+def _aria2_control(total_length: int) -> bytes:
+    piece_length = 4
+    bitfield_length = ((total_length + piece_length - 1) // piece_length + 7) // 8
+    return b"".join(
+        [
+            b"\x00\x01",
+            bytes(4),
+            (0).to_bytes(4, "big"),
+            piece_length.to_bytes(4, "big"),
+            total_length.to_bytes(8, "big"),
+            (0).to_bytes(8, "big"),
+            bitfield_length.to_bytes(4, "big"),
+            bytes(bitfield_length),
+            (0).to_bytes(4, "big"),
+        ]
+    )
+
+
 def _wait_until(predicate: Callable[[], bool], *, timeout: float = TIMEOUT) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -300,6 +318,50 @@ def test_aria2_controlled_file_waits_until_control_file_is_removed(
     control.unlink()
     _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
     assert not movie.exists()
+    assert errors == []
+
+
+def test_aria2_file_waits_until_main_size_reaches_recorded_total(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10))
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"12345")
+    _write(tmp_path / "report.pdf", "report")
+    watcher, results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+    time.sleep(FAST_SETTLE * 3)
+    assert movie.read_bytes() == b"12345"
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+    assert all(record.source.name != "movie.mkv" for result in results for record in result.moved)
+
+    with movie.open("ab") as handle:
+        handle.write(b"67890")
+    _wait_until(lambda: (tmp_path / "视频" / "movie.mkv").is_file())
+    assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"1234567890"
+    assert not movie.exists()
+    assert control.is_file()
+    assert errors == []
+
+
+def test_aria2_control_file_without_main_file_is_left_alone(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    control = tmp_path / "ubuntu.iso.aria2"
+    control.write_bytes(_aria2_control(1024))
+    _write(tmp_path / "report.pdf", "report")
+    watcher, results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    _wait_until(lambda: (tmp_path / "文档" / "report.pdf").is_file())
+    time.sleep(FAST_SETTLE * 3)
+    assert control.is_file()
+    assert not (tmp_path / "ubuntu.iso").exists()
+    assert [record.source.name for result in results for record in result.moved] == ["report.pdf"]
     assert errors == []
 
 

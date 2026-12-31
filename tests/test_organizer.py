@@ -15,6 +15,7 @@ import pytest
 
 from pouchy.organizer import (
     REASON_ARIA2,
+    REASON_ARIA2_INCOMPLETE,
     REASON_CONFLICT_SKIPPED,
     REASON_CONFLICT_SKIPPED_DIRECTORY,
     REASON_INCOMPLETE,
@@ -33,6 +34,23 @@ def _write(path: Path, content: str = "x") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path
+
+
+def _aria2_control(total_length: int, *, piece_length: int = 4) -> bytes:
+    bitfield_length = ((total_length + piece_length - 1) // piece_length + 7) // 8
+    return b"".join(
+        [
+            b"\x00\x01",
+            bytes(4),
+            (0).to_bytes(4, "big"),
+            piece_length.to_bytes(4, "big"),
+            total_length.to_bytes(8, "big"),
+            (0).to_bytes(8, "big"),
+            bitfield_length.to_bytes(4, "big"),
+            bytes(bitfield_length),
+            (0).to_bytes(4, "big"),
+        ]
+    )
 
 
 def test_organizes_common_categories_from_root(tmp_path: Path) -> None:
@@ -117,7 +135,7 @@ def test_unknown_and_no_extension_files_stay_in_place(tmp_path: Path) -> None:
 
 def test_incomplete_temp_files_and_aria2_controlled_files_are_skipped(tmp_path: Path) -> None:
     temp_names = ["download.part", "movie.mp4.crdownload", "file.zip.download", "work.tmp"]
-    temp_names += ["movie.aria2", "UPPER.PART"]
+    temp_names += ["movie.aria2", "UPPER.PART", "big.bin.partial", "video.mp4.OPDOWNLOAD"]
     for name in temp_names:
         _write(tmp_path / name, "temp")
     control = _write(tmp_path / "ubuntu.iso.aria2", "control")
@@ -138,6 +156,88 @@ def test_incomplete_temp_files_and_aria2_controlled_files_are_skipped(tmp_path: 
     for name in temp_names:
         assert reasons[name] == REASON_INCOMPLETE
     assert reasons["ubuntu.iso"] == REASON_ARIA2
+
+
+def test_aria2_controlled_file_waits_until_main_size_reaches_recorded_total(
+    tmp_path: Path,
+) -> None:
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10))
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"12345")
+    _write(tmp_path / "report.pdf", "report")
+
+    result = organize_directory(tmp_path)
+
+    assert [record.source.name for record in result.moved] == ["report.pdf"]
+    reasons = {skip.path.name: skip.reason for skip in result.skipped}
+    assert reasons["movie.mkv"] == REASON_ARIA2_INCOMPLETE
+    assert reasons["movie.mkv.aria2"] == REASON_INCOMPLETE
+    assert movie.read_bytes() == b"12345"
+    assert control.is_file()
+    assert not (tmp_path / "视频").exists()
+
+    movie.write_bytes(b"0123456789")
+    second = organize_directory(tmp_path)
+
+    assert [record.source.name for record in second.moved] == ["movie.mkv"]
+    assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"0123456789"
+    assert not movie.exists()
+    assert control.is_file()
+    reasons = {skip.path.name: skip.reason for skip in second.skipped}
+    assert reasons["movie.mkv.aria2"] == REASON_INCOMPLETE
+
+
+def test_aria2_main_larger_than_recorded_total_is_organized(tmp_path: Path) -> None:
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(5))
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"more than five")
+
+    result = organize_directory(tmp_path)
+
+    assert [record.source.name for record in result.moved] == ["movie.mkv"]
+    assert (tmp_path / "视频" / "movie.mkv").read_bytes() == b"more than five"
+    assert control.is_file()
+
+
+def test_aria2_control_file_without_main_file_is_not_misoperated(tmp_path: Path) -> None:
+    control = tmp_path / "ubuntu.iso.aria2"
+    control.write_bytes(_aria2_control(1024))
+
+    result = organize_directory(tmp_path)
+
+    assert result.moved == ()
+    assert [(skip.path.name, skip.reason) for skip in result.skipped] == [
+        ("ubuntu.iso.aria2", REASON_INCOMPLETE)
+    ]
+    assert control.is_file()
+    assert [item.name for item in tmp_path.iterdir()] == ["ubuntu.iso.aria2"]
+
+
+def test_aria2_unreadable_control_file_is_skipped_conservatively(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    movie = _write(tmp_path / "movie.mkv", "movie")
+    control = tmp_path / "movie.mkv.aria2"
+    control.write_bytes(_aria2_control(10))
+    _write(tmp_path / "report.pdf", "report")
+    real_read_bytes = Path.read_bytes
+
+    def failing_read_bytes(self: Path) -> bytes:
+        if self == control:
+            raise PermissionError("拒绝读取控制文件")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", failing_read_bytes)
+
+    result = organize_directory(tmp_path)
+
+    assert [record.source.name for record in result.moved] == ["report.pdf"]
+    reasons = {skip.path.name: skip.reason for skip in result.skipped}
+    assert reasons["movie.mkv"] == REASON_ARIA2
+    assert movie.read_text(encoding="utf-8") == "movie"
+    assert control.is_file()
 
 
 def test_conflicts_are_renamed_without_overwriting(tmp_path: Path) -> None:
@@ -1975,8 +2075,14 @@ def test_incomplete_reason_is_shared_completion_check(tmp_path: Path) -> None:
     partial = _write(tmp_path / "download.crdownload", "partial")
     movie = _write(tmp_path / "movie.mkv", "movie")
     _write(tmp_path / "movie.mkv.aria2", "control")
+    waiting = _write(tmp_path / "archive.zip", "short")
+    (tmp_path / "archive.zip.aria2").write_bytes(_aria2_control(10))
+    reached = _write(tmp_path / "song.mp3", "long enough")
+    (tmp_path / "song.mp3.aria2").write_bytes(_aria2_control(5))
 
     assert incomplete_reason(tmp_path, complete) is None
     assert incomplete_reason(tmp_path, partial) == REASON_INCOMPLETE
     assert incomplete_reason(tmp_path, movie) == REASON_ARIA2
+    assert incomplete_reason(tmp_path, waiting) == REASON_ARIA2_INCOMPLETE
+    assert incomplete_reason(tmp_path, reached) is None
     assert incomplete_reason(tmp_path, tmp_path / "UPPER.PART") == REASON_INCOMPLETE

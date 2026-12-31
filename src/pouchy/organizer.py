@@ -11,15 +11,20 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from pouchy.aria2 import Aria2ControlError
+from pouchy.aria2 import read_total_length as read_aria2_total_length
 from pouchy.config import CONFLICT_POLICIES, DEFAULT_CONFLICT_POLICY
 from pouchy.rules import Rule, default_rules, find_rule
 
 ARIA2_SUFFIX = ".aria2"
 # 常见未完成/临时后缀；文件本身带有这些后缀时不会被移动。
-INCOMPLETE_SUFFIXES = frozenset({".part", ".crdownload", ".download", ".tmp", ARIA2_SUFFIX})
+INCOMPLETE_SUFFIXES = frozenset(
+    {".part", ".partial", ".crdownload", ".opdownload", ".download", ".tmp", ARIA2_SUFFIX}
+)
 
 REASON_INCOMPLETE = "临时或未完成文件"
 REASON_ARIA2 = "存在同名 .aria2 控制文件，可能尚未下载完成"
+REASON_ARIA2_INCOMPLETE = "主文件大小未达到 .aria2 控制文件记录的总长度，继续等待"
 REASON_UNKNOWN = "无法识别的文件类型"
 REASON_CONFLICT_SKIPPED = "目标位置已存在同名文件，按跳过策略保留原文件"
 REASON_CONFLICT_SKIPPED_DIRECTORY = "目标位置已存在同名文件夹，按跳过策略保留原文件"
@@ -84,8 +89,8 @@ def organize_directory(
     ``only`` 给出时只考虑根目录中文件名在其中的条目，其余条目完全忽略
     （不移动，也不计入结果），供常驻监控按已稳定的文件分批整理；
     ``None`` 时处理根目录中的全部条目。
-    未完成/临时文件、带同名 ``.aria2`` 控制文件的文件、没有命中任何规则的文件留在原处；
-    其余文件按命中规则移入对应目标目录。``conflict_policy`` 决定同名冲突的处理：
+    未完成/临时文件、未达到同名 ``.aria2`` 控制文件记录总长度的文件、没有命中任何规则的文件
+    留在原处；其余文件按命中规则移入对应目标目录。``conflict_policy`` 决定同名冲突的处理：
     ``rename``（默认）改名为 ``名称 (1).扩展名``，``overwrite`` 覆盖目标同名文件
     （同一文件系统原子替换；跨文件系统经目标目录临时文件安全替换），``skip`` 保留根目录
     原文件。非法策略在移动任何文件前抛出 ``ValueError``。
@@ -451,14 +456,21 @@ def _remove_temp_after_failure(temp_path: Path) -> str:
 def incomplete_reason(root: Path, entry: Path) -> str | None:
     """返回根目录条目当前不宜整理的原因；``None`` 表示通过基础完成判定。
 
-    这是单次整理与常驻监控共用的「是否可整理」判断：带临时/未完成后缀，
-    或存在同名 ``.aria2`` 控制文件时返回对应原因。检查文件属性时的
+    这是单次整理与常驻监控共用的「是否可整理」判断：带临时/未完成后缀时跳过；
+    存在同名 ``.aria2`` 控制文件时读取其中记录的总长度，主文件实际大小小于总长度
+    则继续等待；控制文件无法读取或无法解析时按未完成保守处理。检查文件属性时的
     ``OSError`` 由调用方处理（单次整理按目录不可读报错，常驻监控留待下次检查）。
     """
     if entry.suffix.lower() in INCOMPLETE_SUFFIXES:
         return REASON_INCOMPLETE
-    if (root / f"{entry.name}{ARIA2_SUFFIX}").exists():
-        return REASON_ARIA2
+    control = root / f"{entry.name}{ARIA2_SUFFIX}"
+    if control.exists():
+        try:
+            total_length = read_aria2_total_length(control)
+        except (OSError, Aria2ControlError):
+            return REASON_ARIA2
+        if entry.stat().st_size < total_length:
+            return REASON_ARIA2_INCOMPLETE
     return None
 
 
