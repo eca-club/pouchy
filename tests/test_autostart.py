@@ -169,19 +169,21 @@ def test_windows_launcher_prefers_pythonw_next_to_python(tmp_path: Path) -> None
     assert windows_launcher(bin_dir / "custom.exe") == bin_dir / "custom.exe"
 
 
-def test_watch_command_on_windows_quotes_space_and_chinese_path() -> None:
-    python = Path("C:/Program Files/中文 目录/python.exe")
+def test_watch_command_on_windows_quotes_space_and_chinese_path(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "Program Files" / "中文 目录"
+    bin_dir.mkdir(parents=True)
+    python = bin_dir / "python.exe"
+    python.write_text("", encoding="utf-8")
 
     command = watch_command(python, system="win32")
 
-    assert command == (
-        "C:\\Program Files\\中文 目录\\python.exe",
-        "-m",
-        "pouchy",
-        "watch",
+    assert command == (str(python), "-m", "pouchy", "watch")
+    assert subprocess.list2cmdline(list(command)) == f'"{python}" -m pouchy watch'
+    windows_path = r"C:\Program Files\中文 目录\pythonw.exe"
+    assert (
+        subprocess.list2cmdline([windows_path, "-m", "pouchy", "watch"])
+        == '"C:\\Program Files\\中文 目录\\pythonw.exe" -m pouchy watch'
     )
-    line = subprocess.list2cmdline(list(command))
-    assert line == '"C:\\Program Files\\中文 目录\\python.exe" -m pouchy watch'
 
 
 def test_watch_command_on_linux_and_macos_keeps_interpreter(tmp_path: Path) -> None:
@@ -425,13 +427,13 @@ def test_create_autostart_selects_backend_for_each_platform(tmp_path: Path) -> N
     )
 
     registry = FakeRegistry()
-    windows_executable = Path("C:/Program Files/中文 目录/python.exe")
+    windows_executable = tmp_path / "Program Files" / "中文 目录" / "python.exe"
     windows_backend = create_autostart(
         system="win32", executable=windows_executable, registry=registry
     )
     assert isinstance(windows_backend, WindowsAutostart)
     windows_state = windows_backend.enable()
-    expected_command = '"C:\\Program Files\\中文 目录\\python.exe" -m pouchy watch'
+    expected_command = f'"{windows_executable}" -m pouchy watch'
     assert windows_state.command == expected_command
     assert registry.values == {WINDOWS_VALUE_NAME: expected_command}
 
