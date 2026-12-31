@@ -12,6 +12,7 @@ from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
 from pouchy.organizer import (
     OrganizeResult,
+    RootDirectoryError,
     TargetDirectoryError,
     organize_directory,
 )
@@ -82,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = organize_directory(
             root, conflict_policy=config.conflict_policy, rules=config.effective_rules()
         )
-    except TargetDirectoryError as exc:
+    except (RootDirectoryError, TargetDirectoryError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     print(format_summary(result))
