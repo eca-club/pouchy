@@ -7,10 +7,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from pouchy import __version__
+from pouchy import __version__, logs
 from pouchy.autostart import AutostartError, create_autostart
 from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
+from pouchy.notify import NotificationDispatcher, notify_result
 from pouchy.organizer import (
     OrganizeResult,
     RootDirectoryError,
@@ -25,7 +26,9 @@ COMMANDS_HELP = (
     "  watch      常驻监控下载目录，新文件完成后自动归档\n"
     "             用法：pouchy watch [目录] [--config 文件]\n"
     "  autostart  管理登录后的开机自启（默认关闭）\n"
-    "             用法：pouchy autostart status|enable|disable"
+    "             用法：pouchy autostart status|enable|disable\n"
+    "  logs       查看最近的整理日志与日志文件位置\n"
+    "             用法：pouchy logs [-n 条数] [--path]"
 )
 CONFIG_HELP = "配置文件路径；省略时读取用户配置目录下的 pouchy/config.toml（不存在则用默认值）"
 _OPTIONS_WITH_VALUE = ("--config",)
@@ -95,6 +98,50 @@ def build_autostart_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"必须是正整数：{value!r}")
+    return number
+
+
+def build_logs_parser() -> argparse.ArgumentParser:
+    """构造 ``pouchy logs`` 的参数解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="pouchy logs",
+        description="查看最近的整理日志；日志只保存在本机，记录每次移动、跳过与失败。",
+    )
+    parser.add_argument(
+        "-n",
+        "--lines",
+        type=_positive_int,
+        default=logs.DEFAULT_RECENT_LINES,
+        metavar="条数",
+        help=f"显示最近多少条日志（默认 {logs.DEFAULT_RECENT_LINES}）",
+    )
+    parser.add_argument("--path", action="store_true", help="只输出日志文件位置")
+    return parser
+
+
+def _run_logs(argv: Sequence[str]) -> int:
+    args = build_logs_parser().parse_args(argv)
+    log_path = logs.default_log_path()
+    if args.path:
+        print(log_path)
+        return 0
+    print(f"日志文件：{log_path}")
+    entries = logs.read_recent(args.lines, path=log_path)
+    if not entries:
+        print("暂无日志。")
+        return 0
+    for entry in entries:
+        print(logs.format_entry(entry))
+    return 0
+
+
 def format_summary(result: OrganizeResult) -> str:
     """把整理结果格式化为可读摘要。"""
     lines = [
@@ -115,6 +162,21 @@ def format_summary(result: OrganizeResult) -> str:
         for skip in result.skipped:
             lines.append(f"  {skip.path.name}：{skip.reason}")
     return "\n".join(lines)
+
+
+def _record_result(result: OrganizeResult) -> None:
+    """单次整理：把整理结果写入日志并同步发送通知。
+
+    日志与通知都是附加能力：任何失败都静默跳过，不能中断整理。
+    """
+    try:
+        logs.log_result(result)
+    except Exception:
+        pass  # 日志写入的意外失败不应影响整理与监控
+    try:
+        notify_result(result)
+    except Exception:
+        pass  # 通知的意外失败不应影响整理与监控
 
 
 def _first_positional_index(arguments: Sequence[str]) -> int | None:
@@ -167,11 +229,25 @@ def _run_watch(args: argparse.Namespace) -> int:
     def show_start() -> None:
         print(f"正在监控：{root}（按 Ctrl+C 停止）", flush=True)
 
+    dispatcher = NotificationDispatcher()
+
     def show_result(result: OrganizeResult) -> None:
         print(format_summary(result), flush=True)
+        try:
+            logs.log_result(result)
+        except Exception:
+            pass  # 日志写入失败不中断监控
+        try:
+            dispatcher.submit(result)
+        except Exception:
+            pass  # 通知入队失败不中断监控
 
     def show_error(exc: Exception) -> None:
         print(f"错误：{exc}（将继续监控）", file=sys.stderr, flush=True)
+        try:
+            logs.log_failure(root, str(exc))
+        except Exception:
+            pass  # 错误日志写入失败不改变原有输出，也不中断监控
 
     try:
         watch_directory(
@@ -188,6 +264,8 @@ def _run_watch(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("已停止常驻监控。")
         return 0
+    finally:
+        dispatcher.close()
     return 0
 
 
@@ -222,11 +300,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     """命令行主入口：第一个位置参数是子命令名时分派子命令，否则执行一次整理。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
     position = _first_positional_index(arguments)
-    if position is not None and arguments[position] in ("watch", "autostart"):
+    if position is not None and arguments[position] in ("watch", "autostart", "logs"):
         name = arguments[position]
         rest = arguments[:position] + arguments[position + 1 :]
         if name == "watch":
             return _run_watch(build_watch_parser().parse_args(rest))
+        if name == "logs":
+            return _run_logs(rest)
         return _run_autostart(build_autostart_parser().parse_args(rest))
 
     args = build_parser().parse_args(arguments)
@@ -248,6 +328,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except (RootDirectoryError, TargetDirectoryError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
+        try:
+            logs.log_failure(root, str(exc))
+        except Exception:
+            pass  # 错误日志写入失败不改变原有错误输出与退出码
         return 2
     print(format_summary(result))
+    _record_result(result)
     return 0
