@@ -53,11 +53,16 @@ def _wait_until(predicate: Callable[[], bool], *, timeout: float = TIMEOUT) -> N
 
 
 def _tree(root: Path) -> dict[str, str]:
-    return {
-        path.relative_to(root).as_posix(): path.read_text(encoding="utf-8")
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-    }
+    """返回目录树中的文件内容；遍历期间被移走的文件跳过（下次轮询再比较）。"""
+    tree: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            tree[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, PermissionError):
+            continue
+    return tree
 
 
 def _make_watcher(
@@ -378,6 +383,67 @@ def test_slow_move_does_not_block_other_files_or_listening(
     assert errors == []
 
 
+def test_file_changed_while_waiting_for_target_lock_is_deferred(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    _write(tmp_path / "first.pdf", "first")
+    _write(tmp_path / "second.pdf", "second")
+    organizer_entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def blocking_organizer(root, *, conflict_policy, rules, only):
+        calls.append(only[0])
+        if not organizer_entered.is_set():
+            organizer_entered.set()
+            release.wait(TIMEOUT)
+        return organize_directory(root, conflict_policy=conflict_policy, rules=rules, only=only)
+
+    watcher, _results, errors = _make_watcher(
+        tmp_path, organizer=blocking_organizer, max_workers=2, settle_seconds=0.3
+    )
+    real_target_lock = watcher._target_lock
+    lock_waiters = threading.Event()
+    attempts = 0
+
+    def tracking_target_lock(target_directory: Path | None) -> threading.Lock:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            lock_waiters.set()
+        return real_target_lock(target_directory)
+
+    watcher._target_lock = tracking_target_lock
+    try:
+        watch_runner(watcher)
+        assert organizer_entered.wait(TIMEOUT)
+        assert lock_waiters.wait(TIMEOUT)
+        holder = calls[0]
+        waiting_name = "second.pdf" if holder == "first.pdf" else "first.pdf"
+        original = "second" if waiting_name == "second.pdf" else "first"
+        waiting_path = tmp_path / waiting_name
+        waiting_target = tmp_path / "文档" / waiting_name
+
+        # 另一个文件正在等同一目标文件夹的移动锁时，向它追加写入。
+        with waiting_path.open("a", encoding="utf-8") as handle:
+            handle.write("-appended")
+        release.set()
+
+        holder_target = tmp_path / "文档" / holder
+        _wait_until(lambda: holder_target.is_file())
+        # 等锁的文件重新复核时发现状态已变，放弃本次移动，尚未交给整理逻辑。
+        assert calls == [holder]
+        assert waiting_path.is_file()
+        assert not waiting_target.exists()
+
+        # 后续按新的文件状态重新稳定后仍会被归档，追加的内容完整保留。
+        _wait_until(lambda: waiting_target.is_file())
+        assert waiting_target.read_text(encoding="utf-8") == f"{original}-appended"
+    finally:
+        release.set()
+    assert errors == []
+
+
 def test_restart_does_not_reorganize_archived_files_but_handles_new_same_name(
     tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
 ) -> None:
@@ -436,8 +502,8 @@ def test_watch_and_single_run_produce_same_result_with_custom_rules(
     single = organize_directory(single_root, conflict_policy="overwrite", rules=rules)
     watcher, results, errors = _make_watcher(watch_root, conflict_policy="overwrite", rules=rules)
     watch_runner(watcher)
-    _wait_until(lambda: _tree(watch_root) == _tree(single_root))
     _wait_until(lambda: sum(result.moved_count for result in results) == 3)
+    assert _tree(watch_root) == _tree(single_root)
 
     assert single.moved_count == 3
     moved_sources = sorted(record.source.name for result in results for record in result.moved)
@@ -631,6 +697,31 @@ def test_watch_directory_rejects_missing_or_non_directory_root(tmp_path: Path) -
     file_path = _write(tmp_path / "report.pdf")
     with pytest.raises(WatchError, match="监控目录不存在或不是目录"):
         watch_directory(file_path, lock_path=tmp_path / "watch.lock")
+
+
+def test_target_lock_key_resolves_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = tmp_path / "real-target"
+    real.mkdir()
+    alias = tmp_path / "alias-target"
+    try:
+        alias.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        original_realpath = os.path.realpath
+
+        def fake_realpath(path: object) -> str:
+            if Path(path) == alias:
+                return str(real)
+            return original_realpath(path)
+
+        monkeypatch.setattr("pouchy.watch.os.path.realpath", fake_realpath)
+
+    watcher = Watcher(tmp_path)
+    other = tmp_path / "other-target"
+    other.mkdir()
+
+    assert watcher._target_lock(alias) is watcher._target_lock(real)
+    assert watcher._target_lock(real) is not watcher._target_lock(other)
+    assert watcher._target_lock(None) is watcher._target_lock(None)
 
 
 def test_watch_directory_rejects_invalid_conflict_policy(tmp_path: Path) -> None:

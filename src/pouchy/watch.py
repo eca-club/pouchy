@@ -387,7 +387,7 @@ class Watcher:
 
     def _target_lock(self, target_directory: Path | None) -> threading.Lock:
         key = (
-            "" if target_directory is None else os.path.normcase(os.path.abspath(target_directory))
+            "" if target_directory is None else os.path.normcase(os.path.realpath(target_directory))
         )
         with self._target_locks_guard:
             lock = self._target_locks.get(key)
@@ -415,10 +415,11 @@ class Watcher:
     ) -> None:
         outcome: OrganizeResult | Exception | None
         try:
-            if not self._unchanged(name, fingerprint):
-                outcome = None
-            else:
-                with self._target_lock(target_directory):
+            with self._target_lock(target_directory):
+                # 取得目标文件夹的移动锁后再复核，避免等锁期间文件被追加写入却仍被搬走。
+                if not self._unchanged(name, fingerprint):
+                    outcome = None
+                else:
                     outcome = self._organizer(
                         self.root,
                         conflict_policy=self._conflict_policy,
