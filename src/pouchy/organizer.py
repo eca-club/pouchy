@@ -11,15 +11,23 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from pouchy import occupancy as occupancy_support
+from pouchy.aria2 import Aria2ControlError
+from pouchy.aria2 import read_control as read_aria2_control
 from pouchy.config import CONFLICT_POLICIES, DEFAULT_CONFLICT_POLICY
 from pouchy.rules import Rule, default_rules, find_rule
 
 ARIA2_SUFFIX = ".aria2"
 # 常见未完成/临时后缀；文件本身带有这些后缀时不会被移动。
-INCOMPLETE_SUFFIXES = frozenset({".part", ".crdownload", ".download", ".tmp", ARIA2_SUFFIX})
+INCOMPLETE_SUFFIXES = frozenset(
+    {".part", ".partial", ".crdownload", ".opdownload", ".download", ".tmp", ARIA2_SUFFIX}
+)
 
 REASON_INCOMPLETE = "临时或未完成文件"
 REASON_ARIA2 = "存在同名 .aria2 控制文件，可能尚未下载完成"
+REASON_ARIA2_INCOMPLETE = "同名 .aria2 控制文件显示下载尚未完成，继续等待"
+REASON_ARIA2_UNCONFIRMED = "存在同名 .aria2 控制文件，但无法确认文件空闲，已保守等待"
+REASON_OCCUPIED = "文件正被其他程序占用，等待释放后再整理"
 REASON_UNKNOWN = "无法识别的文件类型"
 REASON_CONFLICT_SKIPPED = "目标位置已存在同名文件，按跳过策略保留原文件"
 REASON_CONFLICT_SKIPPED_DIRECTORY = "目标位置已存在同名文件夹，按跳过策略保留原文件"
@@ -27,6 +35,17 @@ REASON_OVERWRITE_BLOCKED = "目标位置已存在同名文件夹，无法覆盖"
 REASON_MOVE_FAILED_PREFIX = "移动失败："
 _OVERWRITE_TEMP_PREFIX = ".pouchy-overwrite-"
 _OVERWRITE_TEMP_SUFFIX = ".tmp"
+
+# 常驻监控遇到这些原因时，文件只是暂时不能整理，下个静默期后继续重试。
+RETRY_REASONS = frozenset(
+    {
+        REASON_INCOMPLETE,
+        REASON_ARIA2,
+        REASON_ARIA2_INCOMPLETE,
+        REASON_ARIA2_UNCONFIRMED,
+        REASON_OCCUPIED,
+    }
+)
 
 
 class TargetDirectoryError(Exception):
@@ -61,6 +80,7 @@ class OrganizeResult:
     root: Path
     moved: tuple[MoveRecord, ...] = ()
     skipped: tuple[SkipRecord, ...] = ()
+    notices: tuple[str, ...] = ()
 
     @property
     def moved_count(self) -> int:
@@ -71,12 +91,21 @@ class OrganizeResult:
         return len(self.skipped)
 
 
+@dataclass(frozen=True)
+class FileAssessment:
+    """单个根目录文件是否可整理的判定结果与需要告知用户的降级说明。"""
+
+    reason: str | None = None
+    notices: tuple[str, ...] = ()
+
+
 def organize_directory(
     root: Path,
     *,
     conflict_policy: str = DEFAULT_CONFLICT_POLICY,
     rules: Sequence[Rule] | None = None,
     only: Collection[str] | None = None,
+    occupancy: occupancy_support.OccupancyDetector | None = None,
 ) -> OrganizeResult:
     """整理 ``root`` 根目录第一层的文件，不进入任何子文件夹。
 
@@ -84,8 +113,11 @@ def organize_directory(
     ``only`` 给出时只考虑根目录中文件名在其中的条目，其余条目完全忽略
     （不移动，也不计入结果），供常驻监控按已稳定的文件分批整理；
     ``None`` 时处理根目录中的全部条目。
-    未完成/临时文件、带同名 ``.aria2`` 控制文件的文件、没有命中任何规则的文件留在原处；
-    其余文件按命中规则移入对应目标目录。``conflict_policy`` 决定同名冲突的处理：
+    未完成/临时文件、aria2 控制文件显示尚未完成的文件、带 ``.aria2`` 控制文件但无法确认
+    空闲的文件、正被其他程序占用的文件、没有命中任何规则的文件留在原处；其余文件按命中
+    规则移入对应目标目录。
+    ``occupancy`` 为 ``None`` 时使用当前平台的默认占用检测器，检测能力不可用时降级并把
+    说明放进结果的 ``notices``。``conflict_policy`` 决定同名冲突的处理：
     ``rename``（默认）改名为 ``名称 (1).扩展名``，``overwrite`` 覆盖目标同名文件
     （同一文件系统原子替换；跨文件系统经目标目录临时文件安全替换），``skip`` 保留根目录
     原文件。非法策略在移动任何文件前抛出 ``ValueError``。
@@ -110,28 +142,33 @@ def organize_directory(
     active_rules = default_rules() if rules is None else tuple(rules)
     moved: list[MoveRecord] = []
     skipped: list[SkipRecord] = []
+    notices: list[str] = []
     candidates: list[tuple[Path, Path]] = []
     try:
         entries = sorted(root.iterdir(), key=lambda item: item.name)
     except OSError as exc:
         raise RootDirectoryError(f"无法读取整理目录：{root}（{exc}）") from exc
     try:
-        for entry in entries:
-            if only_names is not None and entry.name not in only_names:
-                continue
-            if not entry.is_file():
-                continue
+        with occupancy_support.occupancy_round():
+            for entry in entries:
+                if only_names is not None and entry.name not in only_names:
+                    continue
+                if not entry.is_file():
+                    continue
 
-            reason = incomplete_reason(root, entry)
-            if reason is not None:
-                skipped.append(SkipRecord(path=entry, reason=reason))
-                continue
+                assessment = assess_file(root, entry, occupancy=occupancy)
+                for notice in assessment.notices:
+                    if notice not in notices:
+                        notices.append(notice)
+                if assessment.reason is not None:
+                    skipped.append(SkipRecord(path=entry, reason=assessment.reason))
+                    continue
 
-            rule = find_rule(entry.name, active_rules)
-            if rule is None:
-                skipped.append(SkipRecord(path=entry, reason=REASON_UNKNOWN))
-                continue
-            candidates.append((entry, rule.target_directory(root)))
+                rule = find_rule(entry.name, active_rules)
+                if rule is None:
+                    skipped.append(SkipRecord(path=entry, reason=REASON_UNKNOWN))
+                    continue
+                candidates.append((entry, rule.target_directory(root)))
     except OSError as exc:
         raise RootDirectoryError(f"无法读取整理目录：{root}（{exc}）") from exc
 
@@ -170,7 +207,9 @@ def organize_directory(
 
         moved.append(MoveRecord(source=entry, destination=destination, overwritten=overwritten))
 
-    return OrganizeResult(root=root, moved=tuple(moved), skipped=tuple(skipped))
+    return OrganizeResult(
+        root=root, moved=tuple(moved), skipped=tuple(skipped), notices=tuple(notices)
+    )
 
 
 def _prepare_target_directory(root: Path, target_dir: Path) -> None:
@@ -448,18 +487,83 @@ def _remove_temp_after_failure(temp_path: Path) -> str:
     return ""
 
 
-def incomplete_reason(root: Path, entry: Path) -> str | None:
-    """返回根目录条目当前不宜整理的原因；``None`` 表示通过基础完成判定。
+def assess_file(
+    root: Path,
+    entry: Path,
+    *,
+    occupancy: occupancy_support.OccupancyDetector | None = None,
+) -> FileAssessment:
+    """判断根目录条目当前是否可整理，并返回降级说明。
 
-    这是单次整理与常驻监控共用的「是否可整理」判断：带临时/未完成后缀，
-    或存在同名 ``.aria2`` 控制文件时返回对应原因。检查文件属性时的
-    ``OSError`` 由调用方处理（单次整理按目录不可读报错，常驻监控留待下次检查）。
+    这是单次整理与常驻监控共用的「是否可整理」判断：
+
+    1. 带临时/未完成后缀时跳过；
+    2. 文件正被其他程序占用时等待；
+    3. 存在同名 ``.aria2`` 控制文件时，读取控制文件的 bitfield 与在途分片数量（并参考
+       主文件实际大小与记录的总长度），只有全部分片已置位、在途分片为 0 才认为完成；
+       控制文件无法读取或解析时按未完成保守处理；
+    4. 占用检测不可用（``UNKNOWN``）或只看得到部分进程（``limited``）时：带 ``.aria2``
+       控制文件的文件无法确认空闲，恢复保守行为继续等待并返回说明；其他文件按基础完成
+       判定继续整理并返回降级说明。
+
+    检查文件属性时的 ``OSError`` 由调用方处理（单次整理按目录不可读报错，
+    常驻监控留待下次检查）。``occupancy`` 为 ``None`` 时使用当前平台默认检测器。
     """
     if entry.suffix.lower() in INCOMPLETE_SUFFIXES:
-        return REASON_INCOMPLETE
-    if (root / f"{entry.name}{ARIA2_SUFFIX}").exists():
-        return REASON_ARIA2
-    return None
+        return FileAssessment(REASON_INCOMPLETE)
+    control = root / f"{entry.name}{ARIA2_SUFFIX}"
+    control_exists = control.exists()
+    aria2_reason: str | None = None
+    if control_exists:
+        try:
+            progress = read_aria2_control(control)
+        except (OSError, Aria2ControlError):
+            aria2_reason = REASON_ARIA2
+        else:
+            if entry.stat().st_size < progress.total_length or not progress.completed:
+                aria2_reason = REASON_ARIA2_INCOMPLETE
+    detector = (
+        occupancy if occupancy is not None else occupancy_support.default_occupancy_detector()
+    )
+
+    def probe() -> occupancy_support.OccupancyResult:
+        try:
+            return detector.check(entry)
+        except Exception as exc:  # noqa: BLE001 - 占用检测是增强能力，任何失败都降级
+            return occupancy_support.OccupancyResult(
+                occupancy_support.OccupancyState.UNKNOWN, f"占用检测执行失败：{exc}"
+            )
+
+    current = occupancy_support.current_round()
+    result = current.occupancy(detector, entry, probe) if current is not None else probe()
+    if result.state is occupancy_support.OccupancyState.BUSY:
+        return FileAssessment(REASON_OCCUPIED)
+    if control_exists:
+        if result.state is occupancy_support.OccupancyState.UNKNOWN:
+            detail = result.detail or "原因未知"
+            return FileAssessment(
+                REASON_ARIA2_UNCONFIRMED, (occupancy_support.degraded_notice(detail),)
+            )
+        if result.limited:
+            detail = result.detail or "存在无法检查的进程"
+            return FileAssessment(
+                REASON_ARIA2_UNCONFIRMED, (occupancy_support.limited_notice(detail),)
+            )
+        return FileAssessment(aria2_reason)
+    if result.state is occupancy_support.OccupancyState.UNKNOWN:
+        detail = result.detail or "原因未知"
+        return FileAssessment(None, (occupancy_support.degraded_notice(detail),))
+    return FileAssessment()
+
+
+def incomplete_reason(
+    root: Path,
+    entry: Path,
+    *,
+    occupancy: occupancy_support.OccupancyDetector | None = None,
+) -> str | None:
+    """返回根目录条目当前不宜整理的原因；``None`` 表示通过完成与占用判定。"""
+    return assess_file(root, entry, occupancy=occupancy).reason
 
 
 def _free_destination(directory: Path, filename: str) -> Path:

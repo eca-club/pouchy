@@ -12,8 +12,9 @@ import pytest
 
 from pouchy import logs as logs_module
 from pouchy.cli import main
-from pouchy.logs import ACTION_FAIL, ACTION_MOVE, ACTION_SKIP, read_recent
+from pouchy.logs import ACTION_FAIL, ACTION_MOVE, ACTION_NOTICE, ACTION_SKIP, read_recent
 from pouchy.notify import NOTIFICATION_TITLE, NOTIFY_THREAD_NAME, build_summary
+from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice
 from pouchy.organizer import (
     REASON_MOVE_FAILED_PREFIX,
     REASON_UNKNOWN,
@@ -379,3 +380,84 @@ def test_watch_runtime_error_is_logged_as_failure(
     datetime.fromisoformat(entries[0].time)
     assert entries[1].action == ACTION_MOVE
     assert entries[1].path == str(downloads / "broken.pdf")
+
+
+def _run_watch_until_first_result(root: Path, kwargs: dict[str, Any]) -> None:
+    stop = threading.Event()
+    report_result = kwargs["on_result"]
+
+    def on_result(result: OrganizeResult) -> None:
+        report_result(result)
+        stop.set()
+
+    watcher = Watcher(
+        root,
+        poll_interval=0.01,
+        settle_seconds=0.02,
+        max_workers=1,
+        on_result=on_result,
+        on_error=kwargs["on_error"],
+        on_notice=kwargs["on_notice"],
+    )
+    watcher.run(stop)
+
+
+def test_watch_records_occupancy_degradation_in_local_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _DegradedDetector:
+        def check(self, path: Path) -> OccupancyResult:
+            return OccupancyResult(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: _DegradedDetector())
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    _run_fast_watch(monkeypatch, _run_watch_until_first_result)
+
+    assert main(["watch", str(downloads)]) == 0
+
+    captured = capsys.readouterr()
+    assert "提示：" in captured.err
+    assert "未找到 lsof 命令" in captured.err
+    entries = read_recent(20)
+    notices = [entry for entry in entries if entry.action == ACTION_NOTICE]
+    assert len(notices) == 1
+    assert notices[0].path == str(downloads)
+    assert notices[0].reason == degraded_notice("未找到 lsof 命令")
+    datetime.fromisoformat(notices[0].time)
+    assert any(
+        entry.action == ACTION_MOVE and Path(entry.path).name == "report.pdf" for entry in entries
+    )
+
+    assert main(["logs"]) == 0
+    out = capsys.readouterr().out
+    assert "[降级]" in out
+    assert str(downloads) in out
+
+
+def test_watch_degradation_log_write_failure_keeps_monitoring_and_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _DegradedDetector:
+        def check(self, path: Path) -> OccupancyResult:
+            return OccupancyResult(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: _DegradedDetector())
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr("pouchy.logs.default_log_path", lambda: blocker / "pouchy.log")
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    _run_fast_watch(monkeypatch, _run_watch_until_first_result)
+
+    assert main(["watch", str(downloads)]) == 0
+
+    captured = capsys.readouterr()
+    assert "提示：" in captured.err
+    assert "未找到 lsof 命令" in captured.err
+    assert "整理目录：" in captured.out
+    assert (downloads / "文档" / "report.pdf").read_text(encoding="utf-8") == "report"

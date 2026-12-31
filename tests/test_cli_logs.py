@@ -9,7 +9,15 @@ import pytest
 
 from pouchy import logs as logs_module
 from pouchy.cli import main
-from pouchy.logs import ACTION_FAIL, ACTION_MOVE, ACTION_SKIP, LogEntry, append_entries
+from pouchy.logs import (
+    ACTION_FAIL,
+    ACTION_MOVE,
+    ACTION_NOTICE,
+    ACTION_SKIP,
+    LogEntry,
+    append_entries,
+)
+from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice
 from pouchy.organizer import REASON_UNKNOWN, RootDirectoryError, TargetDirectoryError
 
 
@@ -174,6 +182,66 @@ def test_help_lists_logs_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
     assert "usage: pouchy logs" in out
     assert "--lines" in out
     assert "--path" in out
+
+
+def test_single_run_records_occupancy_degradation_in_local_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _DegradedDetector:
+        def check(self, path: Path) -> OccupancyResult:
+            return OccupancyResult(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: _DegradedDetector())
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+
+    assert main([str(downloads)]) == 0
+
+    captured = capsys.readouterr()
+    assert "提示：" in captured.err
+    assert "未找到 lsof 命令" in captured.err
+    entries = logs_module.read_recent(10)
+    notices = [entry for entry in entries if entry.action == ACTION_NOTICE]
+    assert len(notices) == 1
+    assert notices[0].path == str(downloads)
+    assert notices[0].reason == degraded_notice("未找到 lsof 命令")
+    datetime.fromisoformat(notices[0].time)
+    assert any(
+        entry.action == ACTION_MOVE and Path(entry.path).name == "report.pdf" for entry in entries
+    )
+
+    assert main(["logs"]) == 0
+    out = capsys.readouterr().out
+    assert "[降级]" in out
+    assert str(downloads) in out
+    assert "未找到 lsof 命令" in out
+
+
+def test_single_run_degradation_log_write_failure_keeps_output_and_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _DegradedDetector:
+        def check(self, path: Path) -> OccupancyResult:
+            return OccupancyResult(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: _DegradedDetector())
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr("pouchy.logs.default_log_path", lambda: blocker / "pouchy.log")
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+
+    assert main([str(downloads)]) == 0
+
+    captured = capsys.readouterr()
+    assert "移动 1 个文件，跳过 0 个文件" in captured.out
+    assert "提示：" in captured.err
+    assert "未找到 lsof 命令" in captured.err
+    assert (downloads / "文档" / "report.pdf").read_text(encoding="utf-8") == "report"
 
 
 def test_single_run_sends_one_notification_with_summary(
