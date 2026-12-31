@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,6 +20,15 @@ _TOP_LEVEL_KEYS = frozenset({"conflict_policy", "use_default_rules", "rules"})
 _RULE_KEYS = frozenset({"category", "extensions", "name_regex", "target"})
 _FORBIDDEN_CATEGORY_CHARS = frozenset('<>:"/\\|?*\x00')
 _FORBIDDEN_EXTENSION_CHARS = frozenset('<>:"/\\|?*\x00')
+_TOML_ESCAPES = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
 
 
 class ConfigError(Exception):
@@ -235,3 +245,74 @@ def _parse_target(value: object, rule_prefix: str) -> str:
             "省略 target 可使用下载目录下的分类子文件夹"
         )
     return value
+
+
+def format_config(config: Config) -> str:
+    """把配置序列化为 TOML 文本；输出可被 :func:`parse_config` 原样读回。"""
+    lines = [
+        f"conflict_policy = {_toml_string(config.conflict_policy)}",
+        f"use_default_rules = {'true' if config.use_default_rules else 'false'}",
+    ]
+    for rule in config.rules:
+        lines.extend(["", "[[rules]]", f"category = {_toml_string(rule.category)}"])
+        if rule.extensions is not None:
+            items = ", ".join(_toml_string(item) for item in rule.extensions)
+            lines.append(f"extensions = [{items}]")
+        if rule.name_regex is not None:
+            lines.append(f"name_regex = {_toml_string(rule.name_regex)}")
+        if rule.target is not None:
+            lines.append(f"target = {_toml_string(rule.target)}")
+    return "\n".join(lines) + "\n"
+
+
+def _toml_string(value: str) -> str:
+    """把字符串写成 TOML 基本字符串，转义反斜杠、引号与控制字符。"""
+    parts = ['"']
+    for char in value:
+        escape = _TOML_ESCAPES.get(char)
+        if escape is not None:
+            parts.append(escape)
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            parts.append(f"\\u{ord(char):04x}")
+        else:
+            parts.append(char)
+    parts.append('"')
+    return "".join(parts)
+
+
+def save_config(config: Config, path: Path) -> None:
+    """校验并把配置原子写入 ``path``。
+
+    先按读取路径重新解析一遍，非法配置不会写盘；写入使用同目录临时文件加
+    替换，失败时原有配置文件保持不变，并抛出 :class:`ConfigError`。
+    """
+    path = Path(path)
+    text = format_config(config)
+    try:
+        parse_config(tomllib.loads(text))
+    except tomllib.TOMLDecodeError as exc:  # pragma: no cover - format_config 生成合法 TOML
+        raise ConfigError(f"配置内容无法保存：{exc}") from exc
+
+    temp_name: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except OSError:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+        temp_name = None
+    except OSError as exc:
+        raise ConfigError(f"无法保存配置文件 {path}：{exc}") from exc
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
