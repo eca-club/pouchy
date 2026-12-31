@@ -82,6 +82,21 @@ def test_path_argument_organizes_given_directory_and_reports_skips(
     assert (tmp_path / "unknown.xyz").is_file()
 
 
+def test_cli_explicit_relative_directory_still_resolves_from_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["downloads"]) == 0
+
+    out = capsys.readouterr().out
+    assert "移动 1 个文件，跳过 0 个文件" in out
+    assert (downloads / "文档" / "report.pdf").read_text(encoding="utf-8") == "report"
+    assert not (downloads / "report.pdf").exists()
+
+
 def test_missing_directory_returns_error_without_traceback(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
