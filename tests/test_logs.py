@@ -8,12 +8,14 @@ from pathlib import Path
 from pouchy.logs import (
     ACTION_FAIL,
     ACTION_MOVE,
+    ACTION_NOTICE,
     ACTION_SKIP,
     LogEntry,
     append_entries,
     default_log_path,
     format_entry,
     log_failure,
+    log_notice,
     log_result,
     read_recent,
 )
@@ -240,6 +242,27 @@ def test_log_failure_records_runtime_error_entry(tmp_path: Path) -> None:
     )
 
 
+def test_log_notice_records_action_time_scope_and_reason(tmp_path: Path) -> None:
+    log_file = tmp_path / "pouchy.log"
+    scope = tmp_path / "downloads"
+    reason = "文件占用检测不可用（未找到 lsof 命令），已降级"
+
+    assert log_notice(scope, reason, log_path=log_file, now=lambda: FIXED_TIME) is True
+
+    assert read_recent(5, path=log_file) == [
+        LogEntry(time=EXPECTED_TIME, action=ACTION_NOTICE, path=str(scope), reason=reason)
+    ]
+    assert format_entry(read_recent(1, path=log_file)[0]) == (
+        f"{EXPECTED_TIME} [降级] {scope}：{reason}"
+    )
+
+
+def test_log_notice_write_failure_returns_false(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    assert log_notice(tmp_path, "降级", log_path=blocker / "pouchy.log") is False
+
+
 def test_read_recent_returns_empty_for_missing_unreadable_or_empty_limit(tmp_path: Path) -> None:
     missing = tmp_path / "missing.log"
     assert read_recent(path=missing) == []
@@ -306,5 +329,8 @@ def test_format_entry_renders_each_action() -> None:
     assert format_entry(LogEntry(time="t", action=ACTION_SKIP, path="a")) == "t [跳过] a"
     assert format_entry(LogEntry(time="t", action=ACTION_FAIL, path="a", reason="移动失败：x")) == (
         "t [失败] a：移动失败：x"
+    )
+    assert format_entry(LogEntry(time="t", action=ACTION_NOTICE, path="a", reason="降级")) == (
+        "t [降级] a：降级"
     )
     assert format_entry(LogEntry(time="t", action="custom", path="a")) == "t [custom] a"

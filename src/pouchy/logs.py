@@ -1,7 +1,8 @@
-"""本地整理日志：记录每次移动、跳过与失败，支持滚动与按条数读取。
+"""本地整理日志：记录每次移动、跳过、失败与降级提示，支持滚动与按条数读取。
 
 日志仅保存在本机，每行一条 JSON 记录，只包含时间、动作、路径与原因，
-不记录文件内容，也不发起任何网络请求。
+不记录文件内容，也不发起任何网络请求。降级提示的 ``path`` 为整理或监控目录
+（范围），``reason`` 为降级原因与保守处理说明。
 """
 
 from __future__ import annotations
@@ -23,12 +24,14 @@ DEFAULT_RECENT_LINES = 20
 ACTION_MOVE = "move"
 ACTION_SKIP = "skip"
 ACTION_FAIL = "fail"
+ACTION_NOTICE = "notice"
 
 _REASON_OVERWRITTEN = "已覆盖同名文件"
 _ACTION_LABELS = {
     ACTION_MOVE: "移动",
     ACTION_SKIP: "跳过",
     ACTION_FAIL: "失败",
+    ACTION_NOTICE: "降级",
 }
 _LOG_FILE_ENV = "POUCHY_LOG_FILE"
 
@@ -127,6 +130,19 @@ def log_failure(
 ) -> bool:
     """追加一条运行级失败记录（如目录不可读、目标目录不可用）；写入失败返回 ``False``。"""
     entry = LogEntry(time=_timestamp(now), action=ACTION_FAIL, path=str(path), reason=reason)
+    return append_entries([entry], path=log_path, max_bytes=max_bytes)
+
+
+def log_notice(
+    scope: Path | str,
+    reason: str,
+    *,
+    log_path: Path | None = None,
+    now: Callable[[], datetime] | None = None,
+    max_bytes: int = MAX_LOG_BYTES,
+) -> bool:
+    """追加一条占用检测降级提示记录；``scope`` 为整理或监控目录；写入失败返回 ``False``。"""
+    entry = LogEntry(time=_timestamp(now), action=ACTION_NOTICE, path=str(scope), reason=reason)
     return append_entries([entry], path=log_path, max_bytes=max_bytes)
 
 

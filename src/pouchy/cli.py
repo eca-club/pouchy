@@ -12,6 +12,7 @@ from pouchy.autostart import AutostartError, create_autostart
 from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
 from pouchy.notify import NotificationDispatcher, notify_result
+from pouchy.occupancy import logger as occupancy_logger
 from pouchy.organizer import (
     OrganizeResult,
     RootDirectoryError,
@@ -112,7 +113,7 @@ def build_logs_parser() -> argparse.ArgumentParser:
     """构造 ``pouchy logs`` 的参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="pouchy logs",
-        description="查看最近的整理日志；日志只保存在本机，记录每次移动、跳过与失败。",
+        description="查看最近的整理日志；日志只保存在本机，记录每次移动、跳过、失败与降级提示。",
     )
     parser.add_argument(
         "-n",
@@ -177,6 +178,11 @@ def _record_result(result: OrganizeResult) -> None:
         notify_result(result)
     except Exception:
         pass  # 通知的意外失败不应影响整理与监控
+    for notice in result.notices:
+        try:
+            logs.log_notice(result.root, notice)
+        except Exception:
+            pass  # 降级提示日志写入失败不影响整理结果与退出码
 
 
 def _first_positional_index(arguments: Sequence[str]) -> int | None:
@@ -249,6 +255,13 @@ def _run_watch(args: argparse.Namespace) -> int:
         except Exception:
             pass  # 错误日志写入失败不改变原有输出，也不中断监控
 
+    def show_notice(notice: str) -> None:
+        print(f"提示：{notice}", file=sys.stderr, flush=True)
+        try:
+            logs.log_notice(root, notice)
+        except Exception:
+            pass  # 降级提示日志写入失败不中断监控
+
     try:
         watch_directory(
             root,
@@ -257,6 +270,7 @@ def _run_watch(args: argparse.Namespace) -> int:
             on_start=show_start,
             on_result=show_result,
             on_error=show_error,
+            on_notice=show_notice,
         )
     except WatchError as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -335,4 +349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     print(format_summary(result))
     _record_result(result)
+    for notice in result.notices:
+        occupancy_logger.warning(notice)
+        print(f"提示：{notice}", file=sys.stderr)
     return 0
