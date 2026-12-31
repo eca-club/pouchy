@@ -13,6 +13,7 @@ from pouchy.logs import (
     append_entries,
     default_log_path,
     format_entry,
+    log_failure,
     log_result,
     read_recent,
 )
@@ -164,12 +165,31 @@ def test_append_entries_rotates_once_when_size_limit_is_reached(tmp_path: Path) 
         '{"time":"2026-12-31T15:50:06+08:00","action":"skip","path":"first.txt",'
         f'"reason":"{REASON_UNKNOWN}"}}'
     ]
-    assert read_recent(10, path=log_file) == [second]
+    assert read_recent(10, path=log_file) == [first, second]
+    assert read_recent(1, path=log_file) == [second]
     assert not log_file.with_name("pouchy.log.2").exists()
 
     assert append_entries([third], path=log_file, max_bytes=10_000) is True
-    assert read_recent(10, path=log_file) == [second, third]
+    assert read_recent(10, path=log_file) == [first, second, third]
+    assert read_recent(2, path=log_file) == [second, third]
     assert [item.name for item in tmp_path.iterdir()] == ["pouchy.log", "pouchy.log.1"]
+
+
+def test_read_recent_fills_from_backup_when_limit_exceeds_current_entries(tmp_path: Path) -> None:
+    log_file = tmp_path / "pouchy.log"
+    backup = log_file.with_name("pouchy.log.1")
+    older = [_entry("b1.txt"), _entry("b2.txt"), _entry("b3.txt")]
+    current = [_entry("c1.txt"), _entry("c2.txt")]
+    assert append_entries(older, path=backup) is True
+    assert append_entries(current, path=log_file) is True
+
+    assert read_recent(10, path=log_file) == older + current
+    assert read_recent(4, path=log_file) == [older[1], older[2], *current]
+    assert read_recent(2, path=log_file) == current
+    assert read_recent(1, path=log_file) == [current[1]]
+
+    log_file.unlink()
+    assert read_recent(2, path=log_file) == older[1:]
 
 
 def test_append_entries_writes_oversized_batch_without_failing(tmp_path: Path) -> None:
@@ -189,6 +209,35 @@ def test_log_write_failure_returns_false_without_raising(tmp_path: Path) -> None
 
     assert log_result(result, path=blocker / "pouchy.log", now=lambda: FIXED_TIME) is False
     assert blocker.read_text(encoding="utf-8") == "keep"
+
+
+def test_log_failure_records_runtime_error_entry(tmp_path: Path) -> None:
+    log_file = tmp_path / "logs" / "pouchy.log"
+
+    assert (
+        log_failure(
+            tmp_path,
+            "无法读取整理目录：拒绝访问",
+            log_path=log_file,
+            now=lambda: FIXED_TIME,
+        )
+        is True
+    )
+    assert read_recent(5, path=log_file) == [
+        LogEntry(
+            time=EXPECTED_TIME,
+            action=ACTION_FAIL,
+            path=str(tmp_path),
+            reason="无法读取整理目录：拒绝访问",
+        )
+    ]
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("keep", encoding="utf-8")
+    assert (
+        log_failure(tmp_path, "原因", log_path=blocker / "pouchy.log", now=lambda: FIXED_TIME)
+        is False
+    )
 
 
 def test_read_recent_returns_empty_for_missing_unreadable_or_empty_limit(tmp_path: Path) -> None:

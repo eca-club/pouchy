@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from pouchy.organizer import (
     MoveRecord,
     OrganizeResult,
     SkipRecord,
+    TargetDirectoryError,
 )
 from pouchy.watch import Watcher
 
@@ -322,3 +324,58 @@ def test_watch_slow_notification_does_not_delay_discovery_or_exit(
     out = capsys.readouterr().out
     assert "second.pdf -> 文档/second.pdf" in out
     assert len(attempts) == 2
+
+
+def test_watch_runtime_error_is_logged_as_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    _write(downloads / "broken.pdf", "broken")
+    state = {"failed": False}
+
+    def fake_organizer(root: Path, **kwargs: Any) -> OrganizeResult:
+        name = kwargs["only"][0]
+        source = root / name
+        if not state["failed"]:
+            state["failed"] = True
+            raise TargetDirectoryError("无法创建目标目录：权限不足")
+        destination = root / "文档" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(destination)
+        return OrganizeResult(
+            root=root, moved=(MoveRecord(source=source, destination=destination),)
+        )
+
+    def run(root: Path, kwargs: dict[str, Any]) -> None:
+        stop = threading.Event()
+        report_result = kwargs["on_result"]
+
+        def on_result(result: OrganizeResult) -> None:
+            report_result(result)
+            stop.set()
+
+        watcher = Watcher(
+            root,
+            poll_interval=0.01,
+            settle_seconds=0.02,
+            max_workers=1,
+            organizer=fake_organizer,
+            on_result=on_result,
+            on_error=kwargs["on_error"],
+        )
+        watcher.run(stop)
+
+    _run_fast_watch(monkeypatch, run)
+
+    assert main(["watch", str(downloads)]) == 0
+    captured = capsys.readouterr()
+    assert "错误：无法创建目标目录：权限不足（将继续监控）" in captured.err
+
+    entries = read_recent(20)
+    assert len(entries) == 2
+    assert entries[0].action == ACTION_FAIL
+    assert entries[0].path == str(downloads)
+    assert entries[0].reason == "无法创建目标目录：权限不足"
+    datetime.fromisoformat(entries[0].time)
+    assert entries[1].action == ACTION_MOVE
+    assert entries[1].path == str(downloads / "broken.pdf")

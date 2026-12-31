@@ -226,6 +226,10 @@ def _run_watch(args: argparse.Namespace) -> int:
 
     def show_error(exc: Exception) -> None:
         print(f"错误：{exc}（将继续监控）", file=sys.stderr, flush=True)
+        try:
+            logs.log_failure(root, str(exc))
+        except Exception:
+            pass  # 错误日志写入失败不改变原有输出，也不中断监控
 
     try:
         watch_directory(
@@ -276,6 +280,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except (RootDirectoryError, TargetDirectoryError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
+        try:
+            logs.log_failure(root, str(exc))
+        except Exception:
+            pass  # 错误日志写入失败不改变原有错误输出与退出码
         return 2
     print(format_summary(result))
     _record_result(result)

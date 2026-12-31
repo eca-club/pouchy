@@ -92,9 +92,7 @@ def log_result(
     max_bytes: int = MAX_LOG_BYTES,
 ) -> bool:
     """把一次整理的结果逐条追加到日志；写入失败返回 ``False``，不抛出。"""
-    timestamp = (datetime.now().astimezone() if now is None else now()).isoformat(
-        timespec="seconds"
-    )
+    timestamp = _timestamp(now)
     entries: list[LogEntry] = []
     for record in result.moved:
         entries.append(
@@ -117,6 +115,23 @@ def log_result(
             )
         )
     return append_entries(entries, path=path, max_bytes=max_bytes)
+
+
+def log_failure(
+    path: Path | str,
+    reason: str,
+    *,
+    log_path: Path | None = None,
+    now: Callable[[], datetime] | None = None,
+    max_bytes: int = MAX_LOG_BYTES,
+) -> bool:
+    """追加一条运行级失败记录（如目录不可读、目标目录不可用）；写入失败返回 ``False``。"""
+    entry = LogEntry(time=_timestamp(now), action=ACTION_FAIL, path=str(path), reason=reason)
+    return append_entries([entry], path=log_path, max_bytes=max_bytes)
+
+
+def _timestamp(now: Callable[[], datetime] | None) -> str:
+    return (datetime.now().astimezone() if now is None else now()).isoformat(timespec="seconds")
 
 
 def append_entries(
@@ -150,10 +165,18 @@ def append_entries(
 
 
 def read_recent(limit: int = DEFAULT_RECENT_LINES, *, path: Path | None = None) -> list[LogEntry]:
-    """读取最近 ``limit`` 条有效日志；文件不存在或不可读时返回空列表。"""
+    """读取最近 ``limit`` 条有效日志；当前文件不足时补读 ``.1`` 备份。"""
     if limit <= 0:
         return []
     path = default_log_path() if path is None else Path(path)
+    entries = _read_entries(path)
+    if len(entries) < limit:
+        backup = path.with_name(path.name + LOG_BACKUP_SUFFIX)
+        entries = _read_entries(backup) + entries
+    return entries[-limit:]
+
+
+def _read_entries(path: Path) -> list[LogEntry]:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
@@ -163,7 +186,7 @@ def read_recent(limit: int = DEFAULT_RECENT_LINES, *, path: Path | None = None) 
         entry = _parse_entry(line)
         if entry is not None:
             entries.append(entry)
-    return entries[-limit:]
+    return entries
 
 
 def _parse_entry(line: str) -> LogEntry | None:

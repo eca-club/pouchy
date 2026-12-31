@@ -10,7 +10,7 @@ import pytest
 from pouchy import logs as logs_module
 from pouchy.cli import main
 from pouchy.logs import ACTION_FAIL, ACTION_MOVE, ACTION_SKIP, LogEntry, append_entries
-from pouchy.organizer import REASON_UNKNOWN
+from pouchy.organizer import REASON_UNKNOWN, RootDirectoryError, TargetDirectoryError
 
 
 def _write(path: Path, content: str = "x") -> Path:
@@ -120,6 +120,29 @@ def test_logs_command_without_log_file_reports_path_and_empty_state(
     assert "暂无日志。" in out
 
 
+def test_logs_command_reads_backup_when_current_file_is_not_enough(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log_file = logs_module.default_log_path()
+    backup = log_file.with_name(log_file.name + ".1")
+    older = [
+        LogEntry(time="t-old-1", action=ACTION_SKIP, path="old1.txt", reason=REASON_UNKNOWN),
+        LogEntry(time="t-old-2", action=ACTION_SKIP, path="old2.txt", reason=REASON_UNKNOWN),
+    ]
+    current = [
+        LogEntry(time="t-new-1", action=ACTION_MOVE, path="new1.txt", destination="b/new1.txt"),
+        LogEntry(time="t-new-2", action=ACTION_FAIL, path="new2.txt", reason="移动失败：x"),
+    ]
+    assert append_entries(older, path=backup) is True
+    assert append_entries(current, path=log_file) is True
+
+    assert main(["logs", "-n", "3"]) == 0
+    out = capsys.readouterr().out
+    assert f"日志文件：{log_file}" in out
+    assert "old1.txt" not in out
+    assert out.index("t-old-2") < out.index("t-new-1") < out.index("t-new-2")
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "abc"])
 def test_logs_command_rejects_invalid_line_count(
     capsys: pytest.CaptureFixture[str], value: str
@@ -209,4 +232,91 @@ def test_log_write_failure_does_not_block_organizing_or_report_error(
     assert "移动 1 个文件，跳过 0 个文件" in captured.out
     assert captured.err == ""
     assert (downloads / "文档" / "report.pdf").is_file()
+    assert blocker.read_text(encoding="utf-8") == "not a directory"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RootDirectoryError("无法读取整理目录：访问被拒绝"),
+        TargetDirectoryError("无法创建目标目录：权限不足"),
+    ],
+)
+def test_single_run_runtime_error_is_logged_as_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+
+    def failing_organize(root: Path, **kwargs: object) -> object:
+        raise error
+
+    monkeypatch.setattr("pouchy.cli.organize_directory", failing_organize)
+
+    assert main([str(downloads)]) == 2
+    captured = capsys.readouterr()
+    assert f"错误：{error}" in captured.err
+    assert captured.out == ""
+
+    entries = logs_module.read_recent(5)
+    assert len(entries) == 1
+    assert entries[0].action == ACTION_FAIL
+    assert entries[0].path == str(downloads)
+    assert entries[0].reason == str(error)
+    datetime.fromisoformat(entries[0].time)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RootDirectoryError("无法读取整理目录：访问被拒绝"),
+        TargetDirectoryError("无法创建目标目录：权限不足"),
+    ],
+)
+def test_single_run_runtime_error_log_failure_keeps_output_and_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    blocker = _write(tmp_path / "blocker", "not a directory")
+    monkeypatch.setattr("pouchy.logs.default_log_path", lambda: blocker / "pouchy.log")
+
+    def failing_organize(root: Path, **kwargs: object) -> object:
+        raise error
+
+    monkeypatch.setattr("pouchy.cli.organize_directory", failing_organize)
+
+    assert main([str(downloads)]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == f"错误：{error}\n"
+    assert captured.out == ""
+    assert blocker.read_text(encoding="utf-8") == "not a directory"
+
+
+def test_watch_error_log_failure_keeps_error_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    blocker = _write(tmp_path / "blocker", "not a directory")
+    monkeypatch.setattr("pouchy.logs.default_log_path", lambda: blocker / "pouchy.log")
+
+    def fake_watch_directory(root: Path, **kwargs: object) -> None:
+        kwargs["on_start"]()
+        kwargs["on_error"](TargetDirectoryError("无法创建目标目录：权限不足"))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("pouchy.cli.watch_directory", fake_watch_directory)
+
+    assert main(["watch", str(downloads)]) == 0
+    captured = capsys.readouterr()
+    assert "错误：无法创建目标目录：权限不足（将继续监控）" in captured.err
+    assert f"正在监控：{downloads}" in captured.out
+    assert "已停止常驻监控。" in captured.out
     assert blocker.read_text(encoding="utf-8") == "not a directory"
