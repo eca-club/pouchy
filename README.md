@@ -41,13 +41,14 @@ pouchy                    整理当前系统的默认下载目录
 pouchy <目录>             整理指定目录
 pouchy watch              常驻监控默认下载目录，新文件完成后自动归档（按 Ctrl+C 停止）
 pouchy watch <目录>       常驻监控指定目录
+pouchy autostart enable   开启登录后自动在后台常驻（status 查看 / disable 关闭）
 pouchy --config <文件>    指定配置文件
 pouchy --help             查看帮助
 ```
 
 整理完成后会输出移动与跳过的数量，并列出每个文件的结果。
 
-目录名本身是 `watch` 时，用 `pouchy ./watch` 或 `pouchy -- watch` 做单次整理，直接写 `pouchy watch` 会当作常驻监控子命令。
+目录名本身是 `watch` 或 `autostart` 时，用 `pouchy ./watch`、`pouchy -- watch` 或 `pouchy -- autostart` 做单次整理，直接写 `pouchy watch`、`pouchy autostart` 会当作子命令。
 
 - 只处理指定目录根目录的文件，不会进入任何子文件夹
 - 默认按扩展名移入 `文档`、`图片`、`视频`、`音频`、`压缩包`；可在配置中用 `[[rules]]` 按扩展名或文件名正则自定义分类与目标目录（含下载目录之外的目录）
@@ -60,7 +61,7 @@ pouchy --help             查看帮助
 - 单个文件移动失败不会中断整次整理，会在摘要中说明原因
 - `pouchy watch` 复用同一套规则、跳过规则、冲突策略与整理逻辑：启动时整理根目录已有的已完成文件，之后新文件在写入稳定后自动归档；只关注根目录，不扫描子文件夹；同一时间只允许一个常驻实例；不写状态文件，重启不会重复整理已归档文件
 
-分类规则、默认下载目录识别方式、失败处理与接管已有目标文件夹的注意事项见 [docs/organize.md](docs/organize.md)；常驻监控的完成判定、等待与移动、单实例、重启和边界见 [docs/watch.md](docs/watch.md)；配置文件位置、规则格式与可复制示例、冲突策略与校验见 [docs/config.md](docs/config.md)。
+分类规则、默认下载目录识别方式、失败处理与接管已有目标文件夹的注意事项见 [docs/organize.md](docs/organize.md)；常驻监控的完成判定、等待与移动、单实例、重启和边界见 [docs/watch.md](docs/watch.md)；开机自启的三平台登记位置、命令与限制见 [docs/autostart.md](docs/autostart.md)；配置文件位置、规则格式与可复制示例、冲突策略与校验见 [docs/config.md](docs/config.md)。
 
 ## 目录结构
 
@@ -73,4 +74,5 @@ pouchy --help             查看帮助
 - [x] 冲突策略可配：重命名（默认）、覆盖、跳过
 - [x] 自定义分类规则：扩展名、文件名正则与目标目录
 - [x] 常驻监控：新文件下载完成后自动归档
+- [x] 开机自启：登录后自动启动常驻监控（默认关闭）
 - [ ] 下载完成检测增强：aria2 精确判定与文件占用检测（见 Issues）
