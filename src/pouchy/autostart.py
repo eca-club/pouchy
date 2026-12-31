@@ -35,6 +35,9 @@ _DESKTOP_EXEC_ESCAPES = {
     "`": "\\`",
     "$": "\\$",
     "\\": "\\\\",
+}
+_KEY_FILE_ESCAPES = {
+    "\\": "\\\\",
     "\n": "\\n",
     "\r": "\\r",
     "\t": "\\t",
@@ -207,7 +210,7 @@ def _path_exists(path: Path) -> bool:
 
 
 def _quote_desktop_exec_arg(argument: str) -> str:
-    """按 Desktop Entry 规范的 Exec 引号规则转义单个参数（含 ``%`` 字段码转义）。"""
+    """Exec 引号层：转义字段码，并按需给单个参数加双引号、转义引号内的特殊字符。"""
     value = argument.replace("%", "%%")
     if not value or any(char in _DESKTOP_EXEC_RESERVED for char in value):
         escaped = "".join(_DESKTOP_EXEC_ESCAPES.get(char, char) for char in value)
@@ -215,8 +218,14 @@ def _quote_desktop_exec_arg(argument: str) -> str:
     return value
 
 
+def _escape_key_file_string(value: str) -> str:
+    """key-file 字符串层：反斜杠写成双反斜杠，换行 / 回车 / 制表符写成转义序列。"""
+    return "".join(_KEY_FILE_ESCAPES.get(char, char) for char in value)
+
+
 def _desktop_entry(command: Sequence[str]) -> str:
-    exec_line = " ".join(_quote_desktop_exec_arg(part) for part in command)
+    exec_value = " ".join(_quote_desktop_exec_arg(part) for part in command)
+    exec_line = _escape_key_file_string(exec_value)
     return "\n".join(
         (
             "[Desktop Entry]",

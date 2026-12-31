@@ -29,7 +29,7 @@ pouchy autostart --help    查看帮助
 登记的命令是当前运行 Pouchy 的 Python 解释器加 `-m pouchy watch`：
 
 - Windows：命令写成 `"<pythonw.exe 或 python.exe 的路径>" -m pouchy watch`。同目录存在 `pythonw.exe` 时优先用它，登录后不弹出控制台窗口；没有时退回 `python.exe`。
-- Linux：桌面项的 `Exec` 按 Desktop Entry 规范对解释器路径加引号并转义，包含空格、中文、`%`、`$`、引号或反斜杠的路径都能正确解析。
+- Linux：桌面项的 `Exec` 按 Desktop Entry 规范编码：先对每个参数做 Exec 引号层转义（含空格等保留字符时加双引号，并转义 `"`、`` ` ``、`$`、`\`；`%` 写成 `%%`），再对整串做 key-file 字符串层转义（每个 `\` 写成 `\\`，换行 / 回车 / 制表符写成对应的反斜杠转义序列）。`tests/test_autostart.py` 对含空格、中文、`%`、`$`、双引号、反引号和反斜杠的路径断言生成的 `Exec` 行。
 - macOS：`ProgramArguments` 是参数数组，路径原样写入 XML plist，空格与中文不需要额外转义。
 
 自启命令只运行 `pouchy watch`（不带其它参数），因此登录后监控的是默认下载目录、读取默认位置的配置文件；这与手动执行 `pouchy watch` 的行为一致。

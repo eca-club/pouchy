@@ -262,15 +262,17 @@ def test_linux_enable_writes_desktop_entry_and_repeated_enable_is_idempotent(
     assert backend.status().enabled is True
 
 
-def test_linux_desktop_exec_escapes_field_codes_quotes_and_backslashes(tmp_path: Path) -> None:
-    raw = '/opt/用户 目录/100% $HOME "x" \\bin'
+def test_linux_desktop_exec_escapes_field_codes_quotes_backticks_and_backslashes(
+    tmp_path: Path,
+) -> None:
+    raw = '/opt/用户 目录/100% $HOME "x" `id` \\bin'
     path = tmp_path / "pouchy.desktop"
     backend = LinuxAutostart((raw, "-m", "pouchy", "watch"), path=path)
 
     backend.enable()
 
     lines = path.read_text(encoding="utf-8").splitlines()
-    assert 'Exec="/opt/用户 目录/100%% \\$HOME \\"x\\" \\\\bin" -m pouchy watch' in lines
+    assert r'Exec="/opt/用户 目录/100%% \\$HOME \\"x\\" \\`id\\` \\\\bin" -m pouchy watch' in lines
 
 
 def test_linux_disable_removes_entry_and_repeated_disable_is_idempotent(tmp_path: Path) -> None:
