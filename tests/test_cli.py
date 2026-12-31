@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from pouchy import __version__
 from pouchy.autostart import LINUX_DESKTOP_FILENAME, AutostartError, AutostartState, LinuxAutostart
 from pouchy.cli import main
+from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice
 from pouchy.organizer import MoveRecord, OrganizeResult, TargetDirectoryError
 from pouchy.watch import InstanceLock, WatchError
 
@@ -628,6 +630,32 @@ def test_help_lists_watch_subcommand(capsys: pytest.CaptureFixture[str]) -> None
     assert "pouchy watch [目录] [--config 文件]" in out
 
 
+def test_single_run_reports_occupancy_degradation_and_still_organizes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _DegradedDetector:
+        def check(self, path: Path) -> OccupancyResult:
+            return OccupancyResult(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: _DegradedDetector())
+    downloads = tmp_path / "downloads"
+    _write(downloads / "report.pdf", "report")
+
+    with caplog.at_level(logging.WARNING, logger="pouchy.occupancy"):
+        assert main([str(downloads)]) == 0
+
+    captured = capsys.readouterr()
+    assert "移动 1 个文件，跳过 0 个文件" in captured.out
+    assert f"提示：{degraded_notice('未找到 lsof 命令')}" in captured.err
+    assert (downloads / "文档" / "report.pdf").read_text(encoding="utf-8") == "report"
+    warnings = [record for record in caplog.records if record.name == "pouchy.occupancy"]
+    assert len(warnings) == 1
+    assert "降级" in warnings[0].getMessage()
+
+
 def test_watch_help_shows_subcommand_usage(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
         main(["watch", "--help"])
@@ -675,6 +703,7 @@ def test_watch_dispatches_root_config_and_callbacks(
             )
         )
         kwargs["on_error"](TargetDirectoryError("目标目录不可写"))
+        kwargs["on_notice"]("文件占用检测不可用（测试）")
 
     monkeypatch.setattr("pouchy.cli.watch_directory", fake_watch_directory)
 
@@ -690,6 +719,7 @@ def test_watch_dispatches_root_config_and_callbacks(
     assert "移动 1 个文件，跳过 0 个文件" in captured.out
     assert "report.pdf -> 文档/report.pdf" in captured.out
     assert "错误：目标目录不可写（将继续监控）" in captured.err
+    assert "提示：文件占用检测不可用（测试）" in captured.err
 
 
 def test_watch_subcommand_after_config_option(

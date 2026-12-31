@@ -21,14 +21,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pouchy import config
+from pouchy import occupancy as occupancy_support
 from pouchy.config import CONFLICT_POLICIES, DEFAULT_CONFLICT_POLICY
 from pouchy.organizer import (
-    REASON_ARIA2,
-    REASON_ARIA2_INCOMPLETE,
-    REASON_INCOMPLETE,
     REASON_MOVE_FAILED_PREFIX,
+    RETRY_REASONS,
     OrganizeResult,
-    incomplete_reason,
+    assess_file,
     organize_directory,
 )
 from pouchy.rules import Rule, default_rules, find_rule
@@ -279,6 +278,8 @@ class Watcher:
     ``organizer`` 默认是 :func:`pouchy.organizer.organize_directory`，测试可注入替身。
     回调都在运行 ``run`` 的主线程中触发：``on_result`` 收到每次整理结果，
     ``on_error`` 收到整理层抛出的可重试错误；未提供 ``on_error`` 时错误直接抛出。
+    ``on_notice`` 收到占用检测降级等一次性说明（同一条在本次监控中只通知一次），
+    同时写入 ``pouchy.occupancy`` 日志记录器。
     """
 
     def __init__(
@@ -294,6 +295,7 @@ class Watcher:
         clock: Callable[[], float] = time.monotonic,
         on_result: Callable[[OrganizeResult], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        on_notice: Callable[[str], None] | None = None,
     ) -> None:
         if poll_interval <= 0:
             raise ValueError("poll_interval 必须大于 0")
@@ -308,6 +310,7 @@ class Watcher:
         self._clock = clock
         self._on_result = on_result
         self._on_error = on_error
+        self._on_notice = on_notice
         self._tracker = ReadinessTracker(settle_seconds)
         self._inflight: dict[str, Fingerprint] = {}
         self._executor: ThreadPoolExecutor | None = None
@@ -316,6 +319,9 @@ class Watcher:
         ] = queue.SimpleQueue()
         self._target_locks: dict[str, threading.Lock] = {}
         self._target_locks_guard = threading.Lock()
+        self._reported_notices: set[str] = set()
+        self._notice_lock = threading.Lock()
+        self._pending_notices: queue.SimpleQueue[str] = queue.SimpleQueue()
 
     def run(self, stop_event: threading.Event | None = None) -> None:
         """循环扫描直到 ``stop_event`` 被设置；退出前等待进行中的整理结束。"""
@@ -348,6 +354,7 @@ class Watcher:
                 continue
             self._inflight[name] = fingerprint
             executor.submit(self._organize_one, name, fingerprint, self._target_directory(name))
+        self._dispatch_notices()
 
     def _snapshot(self) -> dict[str, Fingerprint]:
         """读取根目录第一层的文件状态；子文件夹（含符号链接指向的目录）不进入。"""
@@ -376,9 +383,30 @@ class Watcher:
     def _organizable(self, path: Path) -> bool:
         """复用整理层的「是否可整理」判断；属性读不到时留到下次扫描。"""
         try:
-            return incomplete_reason(self.root, path) is None
+            assessment = assess_file(self.root, path)
         except OSError:
             return False
+        self._queue_notices(assessment.notices)
+        return assessment.reason is None
+
+    def _queue_notices(self, notices: Sequence[str]) -> None:
+        if not notices:
+            return
+        with self._notice_lock:
+            fresh = [notice for notice in notices if notice not in self._reported_notices]
+            self._reported_notices.update(fresh)
+        for notice in fresh:
+            self._pending_notices.put(notice)
+
+    def _dispatch_notices(self) -> None:
+        while True:
+            try:
+                notice = self._pending_notices.get_nowait()
+            except queue.Empty:
+                return
+            occupancy_support.logger.warning(notice)
+            if self._on_notice is not None:
+                self._on_notice(notice)
 
     def _target_directory(self, name: str) -> Path | None:
         rule = find_rule(name, self._rules)
@@ -407,9 +435,11 @@ class Watcher:
             current = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
             if current != fingerprint:
                 return False
-            return incomplete_reason(self.root, path) is None
+            assessment = assess_file(self.root, path)
         except OSError:
             return False
+        self._queue_notices(assessment.notices)
+        return assessment.reason is None
 
     def _organize_one(
         self, name: str, fingerprint: Fingerprint, target_directory: Path | None
@@ -436,9 +466,10 @@ class Watcher:
             try:
                 name, fingerprint, outcome = self._results.get_nowait()
             except queue.Empty:
-                return
+                break
             self._inflight.pop(name, None)
             self._handle_outcome(name, fingerprint, outcome, now)
+        self._dispatch_notices()
 
     def _handle_outcome(
         self,
@@ -447,6 +478,8 @@ class Watcher:
         outcome: OrganizeResult | Exception | None,
         now: float,
     ) -> None:
+        if isinstance(outcome, OrganizeResult):
+            self._queue_notices(outcome.notices)
         if isinstance(outcome, Exception):
             self._report_error(outcome)
             if self._tracker.fingerprint(name) == fingerprint:
@@ -468,11 +501,7 @@ class Watcher:
         if skip is None:
             self._tracker.mark_retry(name, now)
             return
-        if skip.reason in (
-            REASON_INCOMPLETE,
-            REASON_ARIA2,
-            REASON_ARIA2_INCOMPLETE,
-        ) or skip.reason.startswith(REASON_MOVE_FAILED_PREFIX):
+        if skip.reason in RETRY_REASONS or skip.reason.startswith(REASON_MOVE_FAILED_PREFIX):
             self._tracker.mark_retry(name, now)
             return
         self._tracker.mark_ignored(name)
@@ -496,6 +525,7 @@ def watch_directory(
     on_start: Callable[[], None] | None = None,
     on_result: Callable[[OrganizeResult], None] | None = None,
     on_error: Callable[[Exception], None] | None = None,
+    on_notice: Callable[[str], None] | None = None,
 ) -> None:
     """运行常驻监控直到 ``stop_event`` 被设置（命令行里按 Ctrl+C 停止）。
 
@@ -536,6 +566,7 @@ def watch_directory(
             max_workers=max_workers,
             on_result=on_result,
             on_error=on_error,
+            on_notice=on_notice,
         )
         watcher.run(stop_event)
     finally:

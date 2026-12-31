@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -10,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice
 from pouchy.organizer import (
     REASON_MOVE_FAILED_PREFIX,
     REASON_UNKNOWN,
@@ -59,6 +62,23 @@ def _aria2_control(total_length: int) -> bytes:
             (0).to_bytes(4, "big"),
         ]
     )
+
+
+class _OccupancyStub:
+    def __init__(
+        self, state: OccupancyState, detail: str = "", *, only: set[str] | None = None
+    ) -> None:
+        self.state = state
+        self.detail = detail
+        self.only = only
+        self.calls: list[str] = []
+
+    def check(self, path: Path) -> OccupancyResult:
+        name = Path(path).name
+        self.calls.append(name)
+        if self.only is not None and name not in self.only:
+            return OccupancyResult(OccupancyState.FREE)
+        return OccupancyResult(self.state, self.detail)
 
 
 def _wait_until(predicate: Callable[[], bool], *, timeout: float = TIMEOUT) -> None:
@@ -362,6 +382,97 @@ def test_aria2_control_file_without_main_file_is_left_alone(
     assert control.is_file()
     assert not (tmp_path / "ubuntu.iso").exists()
     assert [record.source.name for result in results for record in result.moved] == ["report.pdf"]
+    assert errors == []
+
+
+def test_occupied_file_waits_without_blocking_and_is_organized_after_release(
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = _OccupancyStub(OccupancyState.BUSY, only={"slow.pdf"})
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    slow = _write(tmp_path / "slow.pdf", "slow")
+    _write(tmp_path / "fast.jpg", "fast")
+    watcher, results, errors = _make_watcher(tmp_path)
+    watch_runner(watcher)
+
+    _wait_until(lambda: (tmp_path / "图片" / "fast.jpg").is_file())
+    time.sleep(FAST_SETTLE * 3)
+    assert slow.is_file()
+    assert not (tmp_path / "文档").exists()
+    assert all(record.source.name != "slow.pdf" for result in results for record in result.moved)
+
+    detector.state = OccupancyState.FREE
+    _wait_until(lambda: (tmp_path / "文档" / "slow.pdf").is_file())
+    assert (tmp_path / "文档" / "slow.pdf").read_text(encoding="utf-8") == "slow"
+    assert not slow.exists()
+    assert errors == []
+
+
+def test_real_open_file_handle_waits_and_release_triggers_organize(
+    tmp_path: Path, watch_runner: Callable[[Watcher], _RunningWatch]
+) -> None:
+    if sys.platform == "darwin":
+        from pouchy.occupancy import _find_lsof
+
+        if _find_lsof() is None:
+            pytest.skip("系统未安装 lsof，占用检测按降级路径运行")
+    held = _write(tmp_path / "slow.pdf", "slow")
+    _write(tmp_path / "fast.jpg", "fast")
+    watcher, _results, errors = _make_watcher(tmp_path, settle_seconds=0.05)
+    with held.open("rb"):
+        watch_runner(watcher)
+        _wait_until(lambda: (tmp_path / "图片" / "fast.jpg").is_file())
+        time.sleep(FAST_SETTLE * 4)
+        assert held.is_file()
+        assert not (tmp_path / "文档" / "slow.pdf").exists()
+    _wait_until(lambda: (tmp_path / "文档" / "slow.pdf").is_file())
+    assert (tmp_path / "文档" / "slow.pdf").read_text(encoding="utf-8") == "slow"
+    assert not held.exists()
+    assert errors == []
+
+
+def test_degraded_occupancy_notice_is_reported_once_and_conservative_checks_remain(
+    tmp_path: Path,
+    watch_runner: Callable[[Watcher], _RunningWatch],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    detector = _OccupancyStub(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+    monkeypatch.setattr("pouchy.occupancy.default_occupancy_detector", lambda: detector)
+    _write(tmp_path / "report.pdf", "report")
+    _write(tmp_path / "photo.jpg", "photo")
+    waiting = tmp_path / "movie.mkv"
+    waiting.write_bytes(b"12345")
+    (tmp_path / "movie.mkv.aria2").write_bytes(_aria2_control(10))
+    notices: list[str] = []
+    results: list[OrganizeResult] = []
+    errors: list[Exception] = []
+    watcher = Watcher(
+        tmp_path,
+        poll_interval=FAST_POLL,
+        settle_seconds=FAST_SETTLE,
+        on_result=results.append,
+        on_error=errors.append,
+        on_notice=notices.append,
+    )
+    with caplog.at_level(logging.WARNING, logger="pouchy.occupancy"):
+        watch_runner(watcher)
+        _wait_until(
+            lambda: (
+                (tmp_path / "文档" / "report.pdf").is_file()
+                and (tmp_path / "图片" / "photo.jpg").is_file()
+            )
+        )
+        time.sleep(FAST_SETTLE * 4)
+
+    assert waiting.read_bytes() == b"12345"
+    assert not (tmp_path / "视频").exists()
+    assert notices == [degraded_notice("未找到 lsof 命令")]
+    warnings = [record for record in caplog.records if record.name == "pouchy.occupancy"]
+    assert len(warnings) == 1
+    assert "降级" in warnings[0].getMessage()
     assert errors == []
 
 

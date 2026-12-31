@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from pouchy.occupancy import OccupancyResult, OccupancyState, degraded_notice
 from pouchy.organizer import (
     REASON_ARIA2,
     REASON_ARIA2_INCOMPLETE,
@@ -20,10 +21,12 @@ from pouchy.organizer import (
     REASON_CONFLICT_SKIPPED_DIRECTORY,
     REASON_INCOMPLETE,
     REASON_MOVE_FAILED_PREFIX,
+    REASON_OCCUPIED,
     REASON_OVERWRITE_BLOCKED,
     REASON_UNKNOWN,
     RootDirectoryError,
     TargetDirectoryError,
+    assess_file,
     incomplete_reason,
     organize_directory,
 )
@@ -51,6 +54,23 @@ def _aria2_control(total_length: int, *, piece_length: int = 4) -> bytes:
             (0).to_bytes(4, "big"),
         ]
     )
+
+
+class _OccupancyStub:
+    def __init__(
+        self, state: OccupancyState, detail: str = "", *, only: set[str] | None = None
+    ) -> None:
+        self.state = state
+        self.detail = detail
+        self.only = only
+        self.calls: list[str] = []
+
+    def check(self, path: Path) -> OccupancyResult:
+        name = Path(path).name
+        self.calls.append(name)
+        if self.only is not None and name not in self.only:
+            return OccupancyResult(OccupancyState.FREE)
+        return OccupancyResult(self.state, self.detail)
 
 
 def test_organizes_common_categories_from_root(tmp_path: Path) -> None:
@@ -238,6 +258,106 @@ def test_aria2_unreadable_control_file_is_skipped_conservatively(
     assert reasons["movie.mkv"] == REASON_ARIA2
     assert movie.read_text(encoding="utf-8") == "movie"
     assert control.is_file()
+
+
+def test_occupied_file_is_skipped_while_other_files_are_organized(tmp_path: Path) -> None:
+    report = _write(tmp_path / "report.pdf", "report")
+    _write(tmp_path / "photo.jpg", "photo")
+    detector = _OccupancyStub(OccupancyState.BUSY, only={"report.pdf"})
+
+    result = organize_directory(tmp_path, occupancy=detector)
+
+    assert [record.source.name for record in result.moved] == ["photo.jpg"]
+    assert [(skip.path.name, skip.reason) for skip in result.skipped] == [
+        ("report.pdf", REASON_OCCUPIED)
+    ]
+    assert report.is_file()
+    assert not (tmp_path / "文档").exists()
+    assert result.notices == ()
+    assert sorted(detector.calls) == ["photo.jpg", "report.pdf"]
+
+
+def test_occupied_file_is_organized_on_next_run_after_release(tmp_path: Path) -> None:
+    report = _write(tmp_path / "report.pdf", "report")
+    detector = _OccupancyStub(OccupancyState.BUSY, only={"report.pdf"})
+
+    first = organize_directory(tmp_path, occupancy=detector)
+    assert first.moved == ()
+    assert first.skipped[0].reason == REASON_OCCUPIED
+    assert report.is_file()
+
+    detector.state = OccupancyState.FREE
+    second = organize_directory(tmp_path, occupancy=detector)
+    assert [record.source.name for record in second.moved] == ["report.pdf"]
+    assert (tmp_path / "文档" / "report.pdf").read_text(encoding="utf-8") == "report"
+
+
+def test_degraded_occupancy_keeps_conservative_checks_and_reports_notice(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path / "report.pdf", "report")
+    _write(tmp_path / "photo.jpg", "photo")
+    waiting = tmp_path / "movie.mkv"
+    waiting.write_bytes(b"12345")
+    (tmp_path / "movie.mkv.aria2").write_bytes(_aria2_control(10))
+    reached = tmp_path / "clip.mp4"
+    reached.write_bytes(b"0123456789")
+    (tmp_path / "clip.mp4.aria2").write_bytes(_aria2_control(10))
+    _write(tmp_path / "download.part", "partial")
+    detector = _OccupancyStub(OccupancyState.UNKNOWN, "未找到 lsof 命令")
+
+    result = organize_directory(tmp_path, occupancy=detector)
+
+    assert sorted(record.source.name for record in result.moved) == [
+        "clip.mp4",
+        "photo.jpg",
+        "report.pdf",
+    ]
+    reasons = {skip.path.name: skip.reason for skip in result.skipped}
+    assert reasons["movie.mkv"] == REASON_ARIA2_INCOMPLETE
+    assert reasons["download.part"] == REASON_INCOMPLETE
+    assert waiting.read_bytes() == b"12345"
+    assert (tmp_path / "视频" / "clip.mp4").read_bytes() == b"0123456789"
+    assert result.notices == (degraded_notice("未找到 lsof 命令"),)
+    # 多个文件重复检测到同一降级原因，只保留一条说明。
+    assert "movie.mkv" not in detector.calls
+
+
+def test_assess_file_surfaces_occupancy_state_and_degradation(tmp_path: Path) -> None:
+    report = _write(tmp_path / "report.pdf", "report")
+
+    busy = assess_file(tmp_path, report, occupancy=_OccupancyStub(OccupancyState.BUSY))
+    assert busy.reason == REASON_OCCUPIED
+    assert busy.notices == ()
+    assert incomplete_reason(tmp_path, report, occupancy=_OccupancyStub(OccupancyState.BUSY)) == (
+        REASON_OCCUPIED
+    )
+
+    degraded = assess_file(
+        tmp_path, report, occupancy=_OccupancyStub(OccupancyState.UNKNOWN, "lsof 缺失")
+    )
+    assert degraded.reason is None
+    assert degraded.notices == (degraded_notice("lsof 缺失"),)
+    assert (
+        incomplete_reason(tmp_path, report, occupancy=_OccupancyStub(OccupancyState.FREE)) is None
+    )
+
+
+def test_assess_file_degrades_when_detector_raises(tmp_path: Path) -> None:
+    report = _write(tmp_path / "report.pdf", "report")
+
+    class _BrokenDetector:
+        def check(self, path: Path) -> OccupancyResult:
+            raise RuntimeError("平台接口不可用")
+
+    assessment = assess_file(tmp_path, report, occupancy=_BrokenDetector())
+    assert assessment.reason is None
+    assert len(assessment.notices) == 1
+    assert "平台接口不可用" in assessment.notices[0]
+    assert "降级" in assessment.notices[0]
+    result = organize_directory(tmp_path, occupancy=_BrokenDetector())
+    assert [record.source.name for record in result.moved] == ["report.pdf"]
+    assert len(result.notices) == 1
 
 
 def test_conflicts_are_renamed_without_overwriting(tmp_path: Path) -> None:

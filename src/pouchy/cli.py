@@ -12,6 +12,7 @@ from pouchy.autostart import AutostartError, create_autostart
 from pouchy.config import ConfigError, load_config
 from pouchy.locations import default_download_dir
 from pouchy.notify import NotificationDispatcher, notify_result
+from pouchy.occupancy import logger as occupancy_logger
 from pouchy.organizer import (
     OrganizeResult,
     RootDirectoryError,
@@ -249,6 +250,9 @@ def _run_watch(args: argparse.Namespace) -> int:
         except Exception:
             pass  # 错误日志写入失败不改变原有输出，也不中断监控
 
+    def show_notice(notice: str) -> None:
+        print(f"提示：{notice}", file=sys.stderr, flush=True)
+
     try:
         watch_directory(
             root,
@@ -257,6 +261,7 @@ def _run_watch(args: argparse.Namespace) -> int:
             on_start=show_start,
             on_result=show_result,
             on_error=show_error,
+            on_notice=show_notice,
         )
     except WatchError as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -335,4 +340,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     print(format_summary(result))
     _record_result(result)
+    for notice in result.notices:
+        occupancy_logger.warning(notice)
+        print(f"提示：{notice}", file=sys.stderr)
     return 0
